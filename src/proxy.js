@@ -7,7 +7,7 @@
 // quirks of free-tier models.
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   formatQuotaResetText,
   isDirectlyCallableProtocol,
@@ -2961,8 +2961,91 @@ async function attemptRoute({
  * the active session runs on another usable provider, and never picks a
  * provider whose credential already failed in this process.
  */
+export const AUTH_INVALIDATION_TTL_MS = 60_000;
+
+function credentialFingerprint(provider) {
+  const token = typeof provider?.token === 'string' ? provider.token : '';
+  return token ? createHash('sha256').update(token).digest('hex').slice(0, 16) : '';
+}
+
+function isModelSpecificAuthError(outcome) {
+  return /\bmodel\b/i.test(`${outcome?.type || ''} ${outcome?.message || ''}`);
+}
+
+function authScopeKey(provider, { modelId = null, tokenHash = '' } = {}) {
+  if (modelId) return `${provider}\0m:${modelId}`;
+  if (tokenHash) return `${provider}\0k:${tokenHash}`;
+  return String(provider || '');
+}
+
+function isInvalidRoute(invalidProviders, providerOrRoute, modelId = null, { providers = null, now = Date.now() } = {}) {
+  if (!invalidProviders) return false;
+  const provider = typeof providerOrRoute === 'object' && providerOrRoute ? providerOrRoute.provider : providerOrRoute;
+  const model = typeof providerOrRoute === 'object' && providerOrRoute ? providerOrRoute.modelId : modelId;
+  if (!provider) return false;
+  if (invalidProviders instanceof Set) return invalidProviders.has(provider);
+  const tokenHash = providers?.get ? credentialFingerprint(providers.get(provider)) : '';
+  const keys = [
+    ...(model ? [authScopeKey(provider, { modelId: model })] : []),
+    ...(tokenHash ? [authScopeKey(provider, { tokenHash })] : []),
+    authScopeKey(provider),
+  ];
+  if (invalidProviders instanceof Map) {
+    for (const key of keys) {
+      const expiresAt = invalidProviders.get(key);
+      if (expiresAt === undefined) continue;
+      if (typeof expiresAt === 'number' && expiresAt <= now) {
+        invalidProviders.delete(key);
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+  if (typeof invalidProviders.has === 'function') {
+    return keys.some((k) => invalidProviders.has(k));
+  }
+  return false;
+}
+
+function markInvalidRoute(invalidProviders, provider, modelId = null, { providerObj = null, modelScoped = false, ttlMs = AUTH_INVALIDATION_TTL_MS, now = Date.now() } = {}) {
+  if (!invalidProviders || !provider) return;
+  if (invalidProviders instanceof Map) {
+    const tokenHash = modelScoped ? '' : credentialFingerprint(providerObj);
+    const key = modelScoped
+      ? authScopeKey(provider, { modelId })
+      : authScopeKey(provider, { tokenHash });
+    invalidProviders.set(key, now + ttlMs);
+    return;
+  }
+  if (typeof invalidProviders.add === 'function') {
+    invalidProviders.add(provider);
+  }
+}
+
+function clearInvalidRoute(invalidProviders, provider, modelId = null, { providerObj = null } = {}) {
+  if (!invalidProviders || !provider) return;
+  if (invalidProviders instanceof Map) {
+    invalidProviders.delete(authScopeKey(provider, { modelId }));
+    const tokenHash = credentialFingerprint(providerObj);
+    if (tokenHash) invalidProviders.delete(authScopeKey(provider, { tokenHash }));
+    invalidProviders.delete(authScopeKey(provider));
+    return;
+  }
+  if (typeof invalidProviders.delete === 'function') {
+    invalidProviders.delete(provider);
+  }
+}
+
+/**
+ * Pick the safest provider/model route for background/alias traffic: a
+ * session's preferred route (when provided), the requested route, the
+ * configured haiku route, the launch default. Never prefers opencode-go when
+ * the active session runs on another usable provider, and never picks a
+ * provider/credential/model whose auth recently failed within the TTL.
+ */
 export function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requestedRoute, providers, invalidProviders, alias, preferredRoute = null }) {
-  const usable = (r) => Boolean(r && providers.has(r.provider) && !invalidProviders.has(r.provider));
+  const usable = (r) => Boolean(r && providers.has(r.provider) && !isInvalidRoute(invalidProviders, r, null, { providers }));
   const avoidGo = (r) =>
     alias && r.provider === 'opencode-go' && defaultRoute.provider !== 'opencode-go' && usable(defaultRoute);
   for (const candidate of [preferredRoute, requestedRoute, haikuRoute, defaultRoute]) {
@@ -2979,31 +3062,33 @@ async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, p
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
       const sameAsCurrent = parsed && parsed.provider === requestedRoute.provider && parsed.modelId === requestedRoute.modelId;
-      if (parsed && !sameAsCurrent && providers.has(parsed.provider) && !invalidProviders.has(parsed.provider)) return parsed;
+      if (parsed && !sameAsCurrent && providers.has(parsed.provider) && !isInvalidRoute(invalidProviders, parsed, null, { providers })) return parsed;
     }
   } catch {
     /* best effort */
   }
   const candidates = [];
-  if (defaultRoute && !invalidProviders.has(defaultRoute.provider)) candidates.push(defaultRoute);
+  if (defaultRoute && !isInvalidRoute(invalidProviders, defaultRoute, null, { providers })) candidates.push(defaultRoute);
   // Include other configured providers, including free models served by OpenCode.
   for (const [pid] of providers) {
-    if (invalidProviders.has(pid)) continue;
-    if (pid === 'opencode') candidates.push({ provider: 'opencode', modelId: pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle' });
-    else {
-      const entry = (catalog?.data || []).find((m) => (catalog?.aliasMap?.get(m.id)?.provider) === pid);
+    if (pid === 'opencode') {
+      const modelId = pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle';
+      if (!isInvalidRoute(invalidProviders, 'opencode', modelId, { providers })) candidates.push({ provider: 'opencode', modelId });
+    } else {
+      const entry = (catalog?.data || []).find((m) => (catalog?.aliasMap?.get(m.id)?.provider) === pid && !isInvalidRoute(invalidProviders, catalog.aliasMap.get(m.id), null, { providers }));
       const hit = entry ? catalog.aliasMap.get(entry.id) : null;
       if (hit) candidates.push(hit);
     }
   }
   if (!candidates.some((c) => c.provider === 'opencode') && providers.has('opencode')) {
-    candidates.push({ provider: 'opencode', modelId: pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle' });
+    const modelId = pickFreeOpencodeModel(catalog, providers, null) || 'big-pickle';
+    if (!isInvalidRoute(invalidProviders, 'opencode', modelId, { providers })) candidates.push({ provider: 'opencode', modelId });
   }
   const seen = new Set();
   const ordered = [];
   for (const c of candidates) {
     const key = `${c.provider}/${c.modelId}`;
-    if (seen.has(key) || invalidProviders.has(c.provider)) continue;
+    if (seen.has(key) || isInvalidRoute(invalidProviders, c, null, { providers })) continue;
     seen.add(key);
     if (c.provider === requestedRoute.provider && c.modelId === requestedRoute.modelId) continue;
     ordered.push(c);
@@ -3996,7 +4081,7 @@ async function handleMessages(req, res, opts, log) {
   // healed after failover) instead of replaying the 401 forever.
   const storedRoute = storedSessionModel ? parseModelRef(storedSessionModel, parseOpts) : null;
   const storedUsable = Boolean(
-    storedRoute && providers.has(storedRoute.provider) && !invalidProviders.has(storedRoute.provider),
+    storedRoute && providers.has(storedRoute.provider) && !isInvalidRoute(invalidProviders, storedRoute, null, { providers }),
   );
   const preferredRoute = storedUsable && !opts.lockModel ? storedRoute : null;
   let route;
@@ -4128,7 +4213,18 @@ async function handleMessages(req, res, opts, log) {
   let successfulRoutePersisted = false;
   let routePersistAttempted = false;
   const persistSuccessfulRoute = async () => {
-    const heal = !oneOffPinBypass && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel));
+    const failedStoredPin = Boolean(
+      failedOver &&
+      storedRoute &&
+      route.provider === storedRoute.provider &&
+      route.modelId === storedRoute.modelId,
+    );
+    const heal =
+      !oneOffPinBypass &&
+      !opts.lockModel &&
+      ((failedOver && !isBackground) ||
+        failedStoredPin ||
+        Boolean(storedSessionModel && !storedUsable && !isBackground));
     const selection = pendingSessionSelection && !opts.lockModel;
     if (successfulRoutePersisted || routePersistAttempted || !sessionId || (!heal && !selection)) return;
     // beforeResponse and the post-outcome call both target the same turn;
@@ -4197,6 +4293,7 @@ async function handleMessages(req, res, opts, log) {
       opts.recordStat?.({ provider: current.provider, modelId: current.modelId, ok: Boolean(outcome?.ok), status: outcome?.ok ? 200 : (outcome?.status || 502), latencyMs: Date.now() - attemptStart, free: routeIsFreeOpencode(current.provider, current.modelId, provider), inputTokens: outcome?.usage?.input_tokens || 0, outputTokens: outcome?.usage?.output_tokens || 0, cacheReadTokens: outcome?.usage?.cache_read_input_tokens || 0, cacheWriteTokens: outcome?.usage?.cache_creation_input_tokens || 0, estimatedInput: Boolean(outcome?.estimatedInput), estimatedOutput: Boolean(outcome?.estimatedOutput), authFailure: Boolean(outcome?.authFailure), failover: attempt > 0, failoverReason: attempt > 0 ? failoverReason : null });
     } catch { /* stats must never break request handling */ }
     if (outcome && outcome.ok) {
+      clearInvalidRoute(invalidProviders, current.provider, current.modelId, { providerObj: provider });
       try {
         const modelInfo = await resolveContextForModel(opts, current.provider, current.modelId);
         opts.contextTracker?.updateAfterResponse(contextTabToken, {
@@ -4232,7 +4329,14 @@ async function handleMessages(req, res, opts, log) {
     if (!rejected && !modelMissing) break;
 
     if (rejected) {
-      invalidProviders.add(current.provider);
+      const ttlMs = Number.isFinite(Number(opts.authInvalidationTtlMs)) && Number(opts.authInvalidationTtlMs) >= 0
+        ? Number(opts.authInvalidationTtlMs)
+        : AUTH_INVALIDATION_TTL_MS;
+      markInvalidRoute(invalidProviders, current.provider, current.modelId, {
+        providerObj: provider,
+        modelScoped: isModelSpecificAuthError(lastOutcome),
+        ttlMs,
+      });
       warnAuthOnce(current.provider);
     }
     const next = await selectFailoverRoute({
@@ -4417,9 +4521,14 @@ export function startProxy(opts) {
     );
   };
 
-  // Providers whose credentials were rejected in THIS process. Process-scoped
-  // on purpose: a refreshed key works immediately on the next launch.
-  const invalidProviders = new Set();
+  // Routes whose credentials were rejected recently (keyed by provider+model
+  // with a TTL) so a transient or model-specific 401/403 does not permanently
+  // disable a healthy provider for the lifetime of the proxy.
+  const invalidProviders = new Map();
+  const authInvalidationTtlMs =
+    Number.isFinite(Number(opts?.authInvalidationTtlMs)) && Number(opts.authInvalidationTtlMs) >= 0
+      ? Number(opts.authInvalidationTtlMs)
+      : AUTH_INVALIDATION_TTL_MS;
 
   // Legacy single-provider callers pass bare model ids; tag them with the
   // synthesized provider so discovery ids and routing agree.
@@ -4637,6 +4746,7 @@ export function startProxy(opts) {
     resumeMode: Boolean(opts?.resumeMode),
     lockModel: Boolean(opts?.lockModel),
     invalidProviders,
+    authInvalidationTtlMs,
     recordStat,
     contextTracker,
     contextModels: catalogModels,
