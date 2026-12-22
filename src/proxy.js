@@ -4224,7 +4224,7 @@ async function handleMessages(req, res, opts, log) {
       !opts.lockModel &&
       ((failedOver && !isBackground) ||
         failedStoredPin ||
-        Boolean(storedSessionModel && !storedUsable && !isBackground));
+        Boolean(storedSessionModel && !storedUsable));
     const selection = pendingSessionSelection && !opts.lockModel;
     if (successfulRoutePersisted || routePersistAttempted || !sessionId || (!heal && !selection)) return;
     // beforeResponse and the post-outcome call both target the same turn;
