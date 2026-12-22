@@ -859,7 +859,7 @@ test('count_tokens rejects malformed JSON and structurally invalid bodies with 4
   const proxy = await startProxy({ baseUrl: 'http://127.0.0.1:1', token: 'tok', model: 'm', haikuModel: 'm' });
   t.after(() => proxy.close());
   const check400 = async (body) => {
-    const res = await request(proxy.port, { path: '/v1/messages/count_tokens', body });
+    const res = await request(proxy.port, { path: '/v1/messages/count_tokens', headers: { 'content-type': 'application/json' }, body });
     assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
     assert.equal(res.json().error.type, 'invalid_request_error');
   };
@@ -8189,9 +8189,9 @@ test('serveChat: creates a plain session without deny-all permissions and sends 
     timeoutMs: 5000,
   });
   assert.equal(answer.text, 'ok');
-  assert.deepEqual(Object.keys(sessionBody), ['title']);
+  assert.deepEqual(Object.keys(sessionBody).sort(), ['permissions', 'title']);
   assert.match(sessionBody.title, /^openbridge:[0-9a-f-]+$/i);
-  assert.equal(Object.hasOwn(sessionBody, 'permissions'), false, 'no deny-all permissions (causes false 429 FreeUsageLimit)');
+  assert.deepEqual(sessionBody.permissions, [{ action: 'question', resource: '*', effect: 'deny' }], 'only interactive question is denied; non-interactive tools stay available');
   assert.match(promptBody.id, /^msg_/, 'prompt idempotency id uses Session.Message.ID format');
   assert.ok(promptBody.text.endsWith('hi'));
   assert.ok(!calls.some((call) => call.endsWith('/api/agent')), 'does not depend on GET /api/agent');
@@ -8853,7 +8853,7 @@ test('live service catalog: spawns a short-lived serve when service.json is miss
   const offlineHome = await mkdtemp(join(tmpdir(), 'ob-offline-'));
   t.after(() => rm(offlineHome, { recursive: true, force: true }));
   await mkdir(join(offlineHome, '.local', 'state', 'opencode'), { recursive: true });
-  await writeFile(join(offlineHome, '.local', 'state', 'opencode', 'service.json'), JSON.stringify({ url: 'http://offline.test:1', password: 'pw' }));
+  await writeFile(join(offlineHome, '.local', 'state', 'opencode', 'service.json'), JSON.stringify({ url: 'http://127.0.0.1:1', password: 'pw' }));
   const offline = await fetchOpencodeServiceCatalog({
     homedir: offlineHome,
     env: {},

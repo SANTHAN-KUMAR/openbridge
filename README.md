@@ -377,8 +377,8 @@ permission rules disable Code Mode (`execute`) so MCP tools are listed directly,
 and allow only `openbridge_*` bridge tools. Built-in OpenCode tools stay at the
 default `ask` permission (kept in the model request because OpenCode's free Zen
 tier refuses tool lists that omit them); every internal permission prompt is
-auto-rejected and the run continues, so no OpenCode built-in tool or other MCP
-server tool ever runs here — only Claude Code executes tools. The Claude Code request's own `tools` are published
+auto-rejected and the run continues, so on bridged routes no OpenCode built-in
+tool or other MCP server tool runs here — only Claude Code executes tools. The Claude Code request's own `tools` are published
 through that MCP server; when the OpenCode model calls one, OpenBridge ends the
 OpenCode run and returns a normal Anthropic `tool_use` block (`stop_reason:
 tool_use`). Claude Code keeps permission prompts and tool execution, and the
@@ -393,12 +393,21 @@ non-free and key-backed routes use the bridge. When the serve instance or model
 does not use the bridge (free tier, older serve builds, injected servers, or a
 model that only writes markup), the prompt-based `<openbridge_tool_call>`
 channel remains: complete tags are parsed live and emitted as `tool_use`, and
-near-miss tool names or slightly malformed JSON are salvaged. Live progress for every serve model includes
+near-miss tool names or slightly malformed JSON are salvaged. On these
+prompt-tool/fallback routes the restricted bridge agent is not used; the model
+is still instructed not to call OpenCode built-in tools, and OpenBridge denies
+the interactive `question` tool at session level and auto-cancels pending
+question forms so headless runs cannot deadlock. If a question still remains
+active, the turn fails fast with `SERVE_TOOL_BLOCKED` instead of waiting for the
+stall timeout. Serve prompts preserve prompt-bearing slash-command arguments
+such as `/plan @SKILL.md ...` while stripping local command wrappers and echoes
+(such as `/model` output). Live progress for every serve model includes
 `message_start` before the first token (so Claude Code shows the model and
 elapsed time), real reasoning `thinking_delta` blocks, streamed text, and
 periodic `message_delta` usage updates carrying the running `output_tokens`
-count; no synthetic reasoning, tool activity, or token counts are invented
-while the provider is silent.
+count; tool-state transitions count as progress without letting a permanently
+static waiting tool reset the stall timer, and no synthetic reasoning, tool
+activity, or token counts are invented while the provider is silent.
 
 More detail, including the session state machine and truncation recovery:
 [docs/architecture.md](docs/architecture.md).
@@ -563,6 +572,14 @@ OpenBridge is deliberately small:
   rewritten; the child gets an isolated settings file.
 - **No shell interpolation.** Model ids, paths and prompts are passed as argv,
   never through `shell: true` with an args array.
+- **Local proxy hardening.** Each launch generates a 256-bit random token and
+  passes it to Claude Code via `ANTHROPIC_AUTH_TOKEN`. Scoped and root
+  `POST /v1/messages` and `POST /v1/messages/count_tokens` require that token
+  (`Authorization: Bearer` or `x-api-key`, constant-time check) and
+  `Content-Type: application/json`. All proxy endpoints reject any `Origin`
+  header and non-loopback `Host` values; `/healthz`, `/v1/models`, and
+  `/openbridge/context` remain unauthenticated on loopback. See
+  [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
@@ -640,12 +657,13 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (157 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (158 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (17 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
   <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (12 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/liluollk" title="liluollk (11 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
+  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (6 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/musaaak" title="musaaak (5 contributions)"><img src="assets/contributors/musaaak.svg" width="64" height="64" alt="musaaak"></a>
   <a href="https://github.com/Dani-Google" title="Dani-Google (4 contributions)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
@@ -655,7 +673,6 @@ Thanks to everyone who has contributed to **OpenBridge**!
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
   <a href="https://github.com/pawanshrivas7" title="pawanshrivas7 (2 contributions)"><img src="assets/contributors/pawanshrivas7.svg" width="64" height="64" alt="pawanshrivas7"></a>
-  <a href="https://github.com/SANTHAN-KUMAR" title="SANTHAN-KUMAR (2 contributions)"><img src="assets/contributors/SANTHAN-KUMAR.svg" width="64" height="64" alt="SANTHAN-KUMAR"></a>
   <a href="https://github.com/aliang5204" title="aliang5204 (1 contribution)"><img src="assets/contributors/aliang5204.svg" width="64" height="64" alt="aliang5204"></a>
   <a href="https://github.com/cyber-suraj" title="cyber-suraj (1 contribution)"><img src="assets/contributors/cyber-suraj.svg" width="64" height="64" alt="cyber-suraj"></a>
   <a href="https://github.com/Divyanshgupta2580" title="Divyanshgupta2580 (1 contribution)"><img src="assets/contributors/Divyanshgupta2580.svg" width="64" height="64" alt="Divyanshgupta2580"></a>

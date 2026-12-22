@@ -174,3 +174,54 @@ test('background alias failover and lockModel never overwrite an explicit sessio
   assert.equal(lockRes.status, 200);
   assert.equal(readSessionModel('s-lock', { env: stateEnv }).model, 'claude-code/p1/m-explicit');
 });
+
+test('credential-level 401 mentioning a model name still skips the dead token across models and null TTL keeps default', async (t) => {
+  const hits = [];
+  const dead = await startServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      hits.push(JSON.parse(raw).model);
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Invalid API key provided for model m-bad' } }));
+    });
+  });
+  const ok = await startServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'ok1',
+      model: 'm-backup',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1 },
+    }));
+  });
+  t.after(() => { dead.close(); ok.close(); });
+
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-cred-scope-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const proxy = await startProxy({
+    providers: new Map([
+      ['p1', { id: 'p1', baseUrl: `http://127.0.0.1:${dead.address().port}/v1`, token: 'dead-shared-key', compat: 'openai' }],
+      ['p2', { id: 'p2', baseUrl: `http://127.0.0.1:${ok.address().port}/v1`, token: 'good-key', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'p1', modelId: 'm-other' },
+    models: [
+      { id: 'p1/m-bad', provider: 'p1', modelId: 'm-bad' },
+      { id: 'p1/m-other', provider: 'p1', modelId: 'm-other' },
+      { id: 'p2/m-backup', provider: 'p2', modelId: 'm-backup' },
+    ],
+    authInvalidationTtlMs: null,
+    stateEnv: { XDG_CACHE_HOME: cacheHome },
+  });
+  t.after(() => proxy.close());
+
+  const res = await sendMsg(proxy.port, {
+    model: 'p1/m-bad',
+    stream: false,
+    max_tokens: 8,
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 't', input_schema: { type: 'object' } }],
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(hits, ['m-bad'], 'dead token must not be retried on p1/m-other even when message mentions model');
+});

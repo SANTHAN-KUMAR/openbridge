@@ -7,7 +7,7 @@
 // quirks of free-tier models.
 
 import http from 'node:http';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   formatQuotaResetText,
   isDirectlyCallableProtocol,
@@ -2246,7 +2246,60 @@ function modelRefForStatusQuery(opts, rawModel) {
   return { provider: opts?.defaultRoute?.provider || 'unknown', modelId: cleaned };
 }
 
+function isLoopbackHostHeader(hostHeader) {
+  if (!hostHeader) return true;
+  if (typeof hostHeader !== 'string') return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === 'localhost' ||
+      hostname === '[::1]' ||
+      hostname === '::1' ||
+      /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(contentType) {
+  if (typeof contentType !== 'string') return false;
+  const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function extractProxyAuthToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+    if (match) return match[1];
+  }
+  const apiKey = req.headers['x-api-key'];
+  if (typeof apiKey === 'string' && apiKey.trim()) return apiKey.trim();
+  return '';
+}
+
 async function handleRequest(req, res, opts, log) {
+  if (req.headers.origin !== undefined) {
+    sendAnthropicError(res, 403, 'invalid_request_error', 'OpenBridge: cross-origin requests are not allowed');
+    return;
+  }
+  if (!isLoopbackHostHeader(req.headers.host)) {
+    sendAnthropicError(res, 403, 'invalid_request_error', 'OpenBridge: forbidden Host header');
+    return;
+  }
   const { fetchImpl, catalog } = opts;
   const url = new URL(req.url, 'http://127.0.0.1');
   const scopedPath = parseScopedPath(url.pathname);
@@ -2379,6 +2432,14 @@ async function handleRequest(req, res, opts, log) {
   }
 
   if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
+    if (opts.authToken && !constantTimeEqual(extractProxyAuthToken(req), opts.authToken)) {
+      sendAnthropicError(res, 401, 'authentication_error', 'OpenBridge: missing or invalid authentication token');
+      return;
+    }
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendAnthropicError(res, 415, 'invalid_request_error', 'OpenBridge: Content-Type must be application/json');
+      return;
+    }
     try {
       const raw = await readBody(req, opts.maxBodyBytes);
       const body = safeParseJson(raw);
@@ -2409,6 +2470,15 @@ async function handleRequest(req, res, opts, log) {
 
   if (req.method !== 'POST' || url.pathname !== '/v1/messages') {
     sendAnthropicError(res, 404, 'not_found_error', `OpenBridge: unknown endpoint ${req.method} ${url.pathname}`);
+    return;
+  }
+
+  if (opts.authToken && !constantTimeEqual(extractProxyAuthToken(req), opts.authToken)) {
+    sendAnthropicError(res, 401, 'authentication_error', 'OpenBridge: missing or invalid authentication token');
+    return;
+  }
+  if (!isJsonContentType(req.headers['content-type'])) {
+    sendAnthropicError(res, 415, 'invalid_request_error', 'OpenBridge: Content-Type must be application/json');
     return;
   }
 
@@ -2527,6 +2597,7 @@ const SERVE_RUN_FAILURE_CODES = new Set([
   'SERVE_RUN_INTERRUPTED',
   'SERVE_EMPTY_ANSWER',
   'SERVE_PERMISSION_REJECTED',
+  'SERVE_TOOL_BLOCKED',
   'PROMPT_FAILED',
 ]);
 
@@ -2963,13 +3034,27 @@ async function attemptRoute({
  */
 export const AUTH_INVALIDATION_TTL_MS = 60_000;
 
+function resolveAuthInvalidationTtlMs(value) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return AUTH_INVALIDATION_TTL_MS;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : AUTH_INVALIDATION_TTL_MS;
+}
+
 function credentialFingerprint(provider) {
   const token = typeof provider?.token === 'string' ? provider.token : '';
   return token ? createHash('sha256').update(token).digest('hex').slice(0, 16) : '';
 }
 
 function isModelSpecificAuthError(outcome) {
-  return /\bmodel\b/i.test(`${outcome?.type || ''} ${outcome?.message || ''}`);
+  const text = `${outcome?.type || ''} ${outcome?.message || ''}`;
+  // Credential-wide rejections can still echo the requested model name; never
+  // treat those as model-specific or failover will retry the same dead key.
+  if (/(invalid|expired|bad|missing|incorrect|revoked).{0,16}(api[\s_-]?key|token|credential|auth)|authentication failed|unauthorized api/i.test(text)) {
+    return false;
+  }
+  return /\bmodel\b/i.test(text);
 }
 
 function authScopeKey(provider, { modelId = null, tokenHash = '' } = {}) {
@@ -3561,14 +3646,35 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         serveFailed: true,
       });
     }
+    if (err && err.code === 'SERVE_TOOL_BLOCKED') {
+      const tool = typeof err.tool === 'string' && err.tool
+        ? err.tool.replace(/[^\w.:-]/g, '?').slice(0, 64)
+        : 'interactive tool';
+      const status = typeof err.toolStatus === 'string' && err.toolStatus
+        ? ` (status: ${err.toolStatus.replace(/[^\w.:-]/g, '?').slice(0, 32)})`
+        : '';
+      const message = `OpenBridge: OpenCode built-in "${tool}" tool is waiting for interactive input${status} in a headless session. OpenBridge cannot answer it; reply in text or use Claude Code's AskUserQuestion instead. Run the model inside OpenCode, or pick another connected provider model with /model.`;
+      return await emitCommittedError({
+        ok: false,
+        status: 504,
+        type: 'api_error',
+        message,
+        headers: { 'x-should-retry': 'false' },
+        authFailure: false,
+        serveFailed: true,
+      });
+    }
     if (err && err.code === 'SERVE_STALLED') {
       const phase = err.phase === 'first_progress' ? 'first_progress' : 'mid_stream';
       const seconds = formatServeTimeoutSeconds(err.timeoutMs, err.elapsedMs);
       const modelLabel = route.modelId || servedModelId(route.provider, route.modelId);
+      const lastTool = typeof err.lastToolName === 'string' && err.lastToolName
+        ? `; last tool: ${err.lastToolName.replace(/[^\w.:/-]/g, '?').slice(0, 64)}${err.lastToolState ? ` (${String(err.lastToolState).replace(/[^\w.:-]/g, '?').slice(0, 32)})` : ''}`
+        : '';
       const message =
         phase === 'first_progress'
-          ? `OpenBridge: OpenCode model run stalled before first output${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`
-          : `OpenBridge: OpenCode model run stopped progressing${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`;
+          ? `OpenBridge: OpenCode model run stalled before first output${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}${lastTool}). Run the model inside OpenCode, or pick another connected provider model with /model.`
+          : `OpenBridge: OpenCode model run stopped progressing${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}${lastTool}). Run the model inside OpenCode, or pick another connected provider model with /model.`;
       return await emitCommittedError({
         ok: false,
         status: 504,
@@ -4329,9 +4435,7 @@ async function handleMessages(req, res, opts, log) {
     if (!rejected && !modelMissing) break;
 
     if (rejected) {
-      const ttlMs = Number.isFinite(Number(opts.authInvalidationTtlMs)) && Number(opts.authInvalidationTtlMs) >= 0
-        ? Number(opts.authInvalidationTtlMs)
-        : AUTH_INVALIDATION_TTL_MS;
+      const ttlMs = resolveAuthInvalidationTtlMs(opts.authInvalidationTtlMs);
       markInvalidRoute(invalidProviders, current.provider, current.modelId, {
         providerObj: provider,
         modelScoped: isModelSpecificAuthError(lastOutcome),
@@ -4525,10 +4629,7 @@ export function startProxy(opts) {
   // with a TTL) so a transient or model-specific 401/403 does not permanently
   // disable a healthy provider for the lifetime of the proxy.
   const invalidProviders = new Map();
-  const authInvalidationTtlMs =
-    Number.isFinite(Number(opts?.authInvalidationTtlMs)) && Number(opts.authInvalidationTtlMs) >= 0
-      ? Number(opts.authInvalidationTtlMs)
-      : AUTH_INVALIDATION_TTL_MS;
+  const authInvalidationTtlMs = resolveAuthInvalidationTtlMs(opts?.authInvalidationTtlMs);
 
   // Legacy single-provider callers pass bare model ids; tag them with the
   // synthesized provider so discovery ids and routing agree.
@@ -4745,6 +4846,7 @@ export function startProxy(opts) {
     resumeSessionId: opts?.resumeSessionId || opts?.sessionId || null,
     resumeMode: Boolean(opts?.resumeMode),
     lockModel: Boolean(opts?.lockModel),
+    authToken: typeof opts?.authToken === 'string' && opts.authToken ? opts.authToken : null,
     invalidProviders,
     authInvalidationTtlMs,
     recordStat,

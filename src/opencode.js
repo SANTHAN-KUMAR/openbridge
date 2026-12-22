@@ -883,29 +883,27 @@ export function modelFamily(modelId) {
 }
 
 /**
- * Find a custom provider in opencode.json. With `wantId`, only that provider
- * is considered; otherwise the first custom/baseURL provider wins.
+ * Find a custom provider in opencode.json for an explicit `wantId`.
  * Base URL may live at the top level or under `options` (opencode's config shape).
+ * Entries without a non-empty string base URL are ignored.
  */
 function findCustomProvider(config, wantId) {
+  if (!wantId || typeof wantId !== 'string') return null;
   const providers = mergedProviderMap(config);
-  for (const [id, p] of Object.entries(providers)) {
-    if (!p || typeof p !== 'object') continue;
-    if (wantId && id !== wantId) continue;
-    const options = p.options && typeof p.options === 'object' ? p.options : {};
-    const baseUrl =
-      p.baseURL || p.base_url || p.apiBase || p.api_base || p.base ||
-      options.baseURL || options.base_url || options.apiBase || options.api_base;
-    if (p.type === 'custom' || (baseUrl && typeof baseUrl === 'string')) {
-      return {
-        id,
-        name: p.name || id,
-        baseUrl: String(baseUrl).replace(/\/+$/, ''),
-        apiKey: p.apiKey || p.api_key || p.apikey || options.apiKey || options.api_key || options.apikey || null,
-      };
-    }
-  }
-  return null;
+  const p = Object.hasOwn(providers, wantId) ? providers[wantId] : null;
+  if (!p || typeof p !== 'object') return null;
+  const options = p.options && typeof p.options === 'object' ? p.options : {};
+  const rawBase =
+    p.baseURL || p.base_url || p.apiBase || p.api_base || p.base ||
+    options.baseURL || options.base_url || options.apiBase || options.api_base;
+  const baseUrl = typeof rawBase === 'string' ? rawBase.trim().replace(/\/+$/, '') : '';
+  if (!baseUrl) return null;
+  return {
+    id: wantId,
+    name: p.name || wantId,
+    baseUrl,
+    apiKey: p.apiKey || p.api_key || p.apikey || options.apiKey || options.api_key || options.apikey || null,
+  };
 }
 
 /** Classify a models-cache provider entry's wire protocol. */
@@ -990,7 +988,7 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
       : credential
         ? credential.source
         : 'live-catalog';
-  } else if (custom) {
+  } else if (custom && !((cacheEntry?.api || PROVIDER_DIRECTORY[pid]?.baseUrl) && (PROVIDER_DIRECTORY[pid]?.compat || classifyProviderCompat(cacheEntry)))) {
     baseUrl = custom.baseUrl;
     compat = 'openai';
     token =
@@ -1074,7 +1072,7 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
       model = picked;
       modelSource = 'opencode models cache';
       catalog = scoped;
-    } else if (custom) {
+    } else if (custom && !((cacheEntry?.api || PROVIDER_DIRECTORY[pid]?.baseUrl) && (PROVIDER_DIRECTORY[pid]?.compat || classifyProviderCompat(cacheEntry)))) {
       // Custom providers define their models in opencode.json, not the cache.
       const entry = mergedProviderMap(config)[pid];
       const map = entry && typeof entry === 'object' ? entry.models : null;
@@ -1500,6 +1498,20 @@ export function providerConnection({ pid, discovery, env = process.env }) {
 
   const cache = discovery.modelsCache && typeof discovery.modelsCache === 'object' ? discovery.modelsCache : {};
   const config = discovery.config || {};
+  const entry = cache[pid];
+  const dir = PROVIDER_DIRECTORY[pid] || {};
+  const builtInBase = entry?.api || dir.baseUrl || null;
+  const builtInCompat = dir.compat || classifyProviderCompat(entry);
+  if (builtInBase && builtInCompat) {
+    return {
+      baseUrl: String(builtInBase).replace(/\/+$/, ''),
+      compat: builtInCompat,
+      protocol: builtInCompat === 'anthropic' ? 'anthropic-messages' : 'openai-chat',
+      integrationID: pid,
+      authScheme: builtInCompat === 'anthropic' ? 'x-api-key' : 'bearer',
+      nativeAnthropic: builtInCompat === 'anthropic',
+    };
+  }
   const custom = findCustomProvider(config, pid);
   if (custom) {
     return {
@@ -1511,19 +1523,7 @@ export function providerConnection({ pid, discovery, env = process.env }) {
       nativeAnthropic: false,
     };
   }
-  const entry = cache[pid];
-  const dir = PROVIDER_DIRECTORY[pid] || {};
-  const baseUrl = entry?.api || dir.baseUrl || null;
-  const compat = dir.compat || classifyProviderCompat(entry);
-  if (!baseUrl || !compat) return {};
-  return {
-    baseUrl: String(baseUrl).replace(/\/+$/, ''),
-    compat,
-    protocol: compat === 'anthropic' ? 'anthropic-messages' : 'openai-chat',
-    integrationID: pid,
-    authScheme: compat === 'anthropic' ? 'x-api-key' : 'bearer',
-    nativeAnthropic: compat === 'anthropic',
-  };
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,6 +1534,32 @@ export function providerConnection({ pid, discovery, env = process.env }) {
 export const LIVE_CATALOG_TTL_MS = 5 * 60 * 1000;
 let liveCatalogCache = null;
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function parseLoopbackServiceUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { ok: false, reason: 'invalid' };
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isIpv4Loopback = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(hostname);
+  const isLoopback = hostname === 'localhost' || hostname === '[::1]' || hostname === '::1' || isIpv4Loopback;
+  if (!isLoopback) {
+    return { ok: false, reason: 'untrusted-origin' };
+  }
+  const path = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, url: `${parsed.origin}${path}` };
+}
+
 async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, timeoutMs = 2500 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -1542,7 +1568,7 @@ async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, 
     if (password) {
       headers.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
     }
-    const res = await fetchImpl(`${baseUrl}${apiPath}`, { method: 'GET', headers, signal: ctrl.signal });
+    const res = await fetchImpl(`${baseUrl}${apiPath}`, { method: 'GET', headers, redirect: 'error', signal: ctrl.signal });
     const text = await res.text().catch(() => '');
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { json = null; }
@@ -1556,6 +1582,8 @@ async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, 
 
 /**
  * Read the running OpenCode service descriptor and verify it via `/api/info`.
+ * Only loopback descriptor URLs are accepted so remote or tampered
+ * `service.json` files cannot inject catalog entries or credentials.
  * The service password is never logged or included in diagnostics.
  */
 export async function readOpencodeServiceInfo({
@@ -1570,14 +1598,19 @@ export async function readOpencodeServiceInfo({
   for (const servicePath of paths) {
     if (!servicePath || !existsSync(servicePath)) continue;
     const raw = readJsonFile(servicePath);
-    if (!raw || typeof raw !== 'object' || typeof raw.url !== 'string' || !/^https?:\/\//i.test(raw.url)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       lastFailure = { ok: false, reason: 'invalid', servicePath };
       continue;
     }
-    const url = raw.url.replace(/\/+$/, '');
+    const checked = parseLoopbackServiceUrl(raw.url);
+    if (!checked.ok) {
+      lastFailure = { ok: false, reason: checked.reason, servicePath };
+      continue;
+    }
+    const url = checked.url;
     const password = typeof raw.password === 'string' ? raw.password : '';
     const info = await serviceApiFetch(url, password, '/api/info', { fetchImpl, timeoutMs });
-    if (!info.ok || !info.json || typeof info.json !== 'object') {
+    if (!info.ok || !info.json || typeof info.json !== 'object' || Array.isArray(info.json)) {
       lastFailure = { ok: false, reason: 'unreachable', servicePath, status: info.status };
       continue;
     }
@@ -1602,31 +1635,39 @@ export function isDirectlyCallableProtocol(protocol) {
   return protocol === 'openai-chat' || protocol === 'anthropic-messages';
 }
 
-function unwrapServiceList(json) {
+function unwrapServiceList(json, { strictKeys = null, allowObjectValues = true } = {}) {
   if (Array.isArray(json)) return json;
-  if (json && Array.isArray(json.data)) return json.data;
-  if (json && Array.isArray(json.models)) return json.models;
-  if (json && Array.isArray(json.providers)) return json.providers;
-  if (json && Array.isArray(json.credentials)) return json.credentials;
-  if (json && typeof json === 'object') return Object.values(json);
-  return [];
+  if (!json || typeof json !== 'object') return [];
+  const keys = strictKeys || ['data', 'models', 'providers', 'credentials'];
+  for (const key of keys) {
+    if (Object.hasOwn(json, key)) return Array.isArray(json[key]) ? json[key] : [];
+  }
+  if (Object.hasOwn(json, 'error')) return [];
+  return allowObjectValues ? Object.values(json) : [];
 }
 
 function parseServiceValue(value) {
   if (typeof value === 'string') {
-    try { return JSON.parse(value); } catch { return null; }
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
 function normalizeServiceCredentials(json) {
   const out = {};
-  for (const entry of unwrapServiceList(json)) {
-    if (!entry || typeof entry !== 'object' || entry.active === false) continue;
-    const pid = entry.integrationID || entry.providerID || entry.id;
-    if (!pid || out[pid]) continue;
+  for (const entry of unwrapServiceList(json, { strictKeys: ['data', 'credentials'], allowObjectValues: false })) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.active === false) continue;
+    const rawPid = entry.integrationID || entry.providerID || entry.id;
+    const pid = typeof rawPid === 'string' ? rawPid.trim() : '';
+    if (!pid || UNSAFE_OBJECT_KEYS.has(pid) || Object.hasOwn(out, pid)) continue;
     const value = parseServiceValue(entry.value);
-    if (value) out[pid] = value;
+    if (!value || !findSecretDeep(value)) continue;
+    out[pid] = value;
   }
   return out;
 }
@@ -1891,9 +1932,11 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
     // opencode-go exists only when the live catalog exposes an entitled Go
     // workspace; an env key or shared workspace key alone is not enough.
     if (pid === 'opencode-go' && !(lp && Array.isArray(lp.models) && lp.models.length > 0)) return;
-    // When the live service catalog is available it is authoritative: hidden
-    // and unentitled providers (e.g. opencode-go with no workspace) disappear.
-    if (hasLiveCatalog && !lp) return;
+    // When the live service catalog is available it is authoritative for
+    // OpenCode-managed and auth-store entries; env and custom opencode.json
+    // providers stay available unless explicitly disabled or opencode-go.
+    const allowWithoutLiveCatalog = info.source === 'env' || info.source === 'opencode.json';
+    if (hasLiveCatalog && !lp && !allowWithoutLiveCatalog) return;
     if (lp && (!Array.isArray(lp.models) || lp.models.length === 0)) return;
     const conn = providerConnection({ pid, discovery, env });
     const token = info.token || '';
@@ -1957,6 +2000,9 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
   const providersCfg = mergedProviderMap(config);
   for (const pid of Object.keys(providersCfg)) {
     if (byId.has(pid)) continue;
+    const entry = cache[pid];
+    const dir = PROVIDER_DIRECTORY[pid] || {};
+    if ((entry?.api || dir.baseUrl) && (dir.compat || classifyProviderCompat(entry))) continue;
     const custom = findCustomProvider(config, pid);
     if (!custom) continue;
     const token = custom.apiKey || pickSecret(auth[pid]) || findSecretDeep(auth[pid]) || firstEnv(env, envKeyNamesFor(pid, cache[pid])) || null;
@@ -3162,14 +3208,15 @@ const CLAUDE_CONTROL_TAGS = [
   'local-command-caveat',
   'command-name',
   'command-message',
-  'command-args',
   'local-command-stdout',
 ];
+const CLAUDE_COMMAND_ARGS_BLOCK_RE = /<command-args\b[^>]*>[\s\S]*?<\/command-args>/gi;
+const CLAUDE_COMMAND_ARGS_RE = /<command-args\b[^>]*>([\s\S]*?)<\/command-args>/gi;
 const CLAUDE_CONTROL_BLOCK_RE = new RegExp(
   `<(${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?<\\/\\1>`,
   'gi',
 );
-const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>`, 'gi');
+const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${[...CLAUDE_CONTROL_TAGS, 'command-args'].join('|')})\\b[^>]*>`, 'gi');
 const SERVE_BRIDGE_PROMPT =
   'You are a helpful coding assistant answering through OpenBridge, the gateway between Claude Code and OpenCode. Follow the conversation history and the latest user request.';
 const SERVE_TEXT_ONLY_PROMPT =
@@ -3202,10 +3249,24 @@ function truncateMiddle(text, maxChars) {
   return value.slice(0, head) + marker + (tail > 0 ? value.slice(-tail) : '');
 }
 
-/** Remove Claude Code local-command/control blocks from one text fragment. */
+/** Remove Claude Code local-command wrappers while preserving prompt-bearing /command args. */
 function stripClaudeControlBlocks(text) {
   if (typeof text !== 'string' || !text) return '';
-  return text.replace(CLAUDE_CONTROL_BLOCK_RE, '').replace(CLAUDE_CONTROL_TAG_ONLY_RE, '').trim();
+  let value = text;
+  const localCommandEcho = /<local-command-stdout\b/i.test(value);
+  if (localCommandEcho) {
+    value = value.replace(CLAUDE_COMMAND_ARGS_BLOCK_RE, '');
+  } else if (value.includes('<command-args')) {
+    value = value.replace(CLAUDE_COMMAND_ARGS_RE, (_, inner) => {
+      const args = String(inner || '').trim();
+      return args ? `\n${args}\n` : '';
+    });
+  }
+  return value
+    .replace(CLAUDE_CONTROL_BLOCK_RE, '')
+    .replace(CLAUDE_CONTROL_TAG_ONLY_RE, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
 }
 
 /** Extract visible system text from an Anthropic system field. */
@@ -3896,6 +3957,12 @@ export const DEFAULT_SERVE_STALL_TIMEOUT_MS = 180000;
 const MIN_SERVE_TIMEOUT_MS = 100;
 const MAX_SERVE_TIMEOUT_MS = 3600000;
 const MAX_CONSECUTIVE_SERVE_POLL_FAILURES = 3;
+const HEADLESS_SESSION_PERMISSIONS = [
+  { action: 'question', resource: '*', effect: 'deny' },
+];
+const DEFAULT_INTERACTIVE_TOOL_GRACE_MS = 5000;
+const MAX_QUESTION_FORM_CANCELS = 6;
+const ACTIVE_INTERACTIVE_TOOL_STATES = new Set(['pending', 'streaming', 'running']);
 
 /** Resolve the outer serve-run timeout from OPENBRIDGE_SERVE_TIMEOUT_MS. */
 export function resolveServeTimeoutMs(env = process.env) {
@@ -3948,6 +4015,7 @@ export async function serveChat({
   pollMs = 750,
   firstProgressTimeoutMs = null,
   stallTimeoutMs = null,
+  interactiveToolGraceMs = DEFAULT_INTERACTIVE_TOOL_GRACE_MS,
   requestTimeoutMs = 15000,
   enqueueTimeoutMs = requestTimeoutMs,
   deleteTimeoutMs = 5000,
@@ -3987,7 +4055,17 @@ export async function serveChat({
   let progressSignature = '';
   let lastMsgId = null;
   let partialChars = 0;
+  let lastToolName = null;
+  let lastToolState = null;
   let promptInfo = { chars: 0, truncated: false, newestUserTrimmed: false };
+  const interactiveGraceMs =
+    Number.isFinite(Number(interactiveToolGraceMs)) && Number(interactiveToolGraceMs) > 0
+      ? Math.floor(Number(interactiveToolGraceMs))
+      : DEFAULT_INTERACTIVE_TOOL_GRACE_MS;
+  let questionFormEndpointUnavailable = false;
+  let lastQuestionFormIssue = null;
+  let questionFormCancels = 0;
+  const questionActiveSince = new Map();
   const logServeDiagnostic = (reason, phase, idleMs = 0) => {
     const payload = {
       model: modelId,
@@ -3999,6 +4077,8 @@ export async function serveChat({
       phase,
       lastMsgId: lastMsgId || null,
       partialChars,
+      lastToolName,
+      lastToolState,
       sessionTitle,
     };
     log(`[openbridge] opencode serve ${reason} ${JSON.stringify(payload)}`);
@@ -4091,12 +4171,33 @@ export async function serveChat({
       signal.addEventListener('abort', onAbort, { once: true });
     });
 
+  const expectedModelId = modelId;
+  const normalizeServeModelId = (value) => {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw) return '';
+    const prefix = providerID ? `${providerID}/` : '';
+    const stripped = prefix && raw.toLowerCase().startsWith(prefix.toLowerCase()) ? raw.slice(prefix.length) : raw;
+    return stripped.toLowerCase();
+  };
+  let modelMismatch = null;
+  let loggedModelMismatch = false;
   /** The model actually used by the run, as reported by the serve messages. */
   const modelIdFrom = (ordered, fallback) => {
     for (let i = ordered.length - 1; i >= 0; i -= 1) {
       if (serveMessageKind(ordered[i]) !== 'assistant') continue;
       const id = ordered[i]?.model?.id || ordered[i]?.info?.model?.id;
-      if (typeof id === 'string' && id) return id;
+      if (typeof id === 'string' && id) {
+        const expectedNorm = normalizeServeModelId(expectedModelId);
+        const reportedNorm = normalizeServeModelId(id);
+        if (expectedNorm && reportedNorm && expectedNorm !== reportedNorm) {
+          modelMismatch = { requested: expectedModelId, served: id };
+          if (!loggedModelMismatch) {
+            loggedModelMismatch = true;
+            log(`[openbridge] opencode serve model mismatch: requested "${expectedModelId}" but server reported "${id}"`);
+          }
+        }
+        return id;
+      }
     }
     return fallback;
   };
@@ -4176,6 +4277,61 @@ export async function serveChat({
     }
   };
 
+  /** List pending OpenCode question forms so the bridge can cancel them headlessly. */
+  const listQuestionForms = async (sessionId) => {
+    if (questionFormEndpointUnavailable) return [];
+    try {
+      const listed = await call('GET', `/api/session/${sessionId}/form`);
+      if (!listed.ok) {
+        if (listed.status === 404) {
+          questionFormEndpointUnavailable = true;
+          return [];
+        }
+        const issue = `HTTP ${listed.status}`;
+        if (issue !== lastQuestionFormIssue) {
+          lastQuestionFormIssue = issue;
+          log(`[openbridge] opencode serve question form check failed (${issue})`);
+        }
+        return [];
+      }
+      lastQuestionFormIssue = null;
+      const forms = Array.isArray(listed.json?.data)
+        ? listed.json.data
+        : Array.isArray(listed.json) ? listed.json : [];
+      return forms.filter((form) =>
+        form && typeof form.id === 'string' && form.id
+        && (form.metadata?.kind === 'question' || form.title === 'Questions'));
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      const issue = err && err.message ? err.message : String(err);
+      if (issue !== lastQuestionFormIssue) {
+        lastQuestionFormIssue = issue;
+        log(`[openbridge] opencode serve question form check failed: ${issue}`);
+      }
+      return [];
+    }
+  };
+
+  const cancelQuestionForm = async (sessionId, formId) => {
+    const reason =
+      'OpenBridge headless session: interactive questions are unavailable. Continue without asking the user; reply in text or use the provided client tools.';
+    try {
+      const replied = await call(
+        'DELETE',
+        `/api/session/${sessionId}/form/${encodeURIComponent(formId)}?message=${encodeURIComponent(reason)}`,
+      );
+      if (!replied.ok) {
+        log(`[openbridge] opencode serve question form cancel failed (HTTP ${replied.status})`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      log(`[openbridge] opencode serve question form cancel failed: ${err.message}`);
+      return false;
+    }
+  };
+
   const preConnectCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
   const reconcileTimeoutMs =
     Number.isFinite(deleteTimeoutMs) && deleteTimeoutMs > 0
@@ -4250,7 +4406,11 @@ export async function serveChat({
     sessionTitle = `openbridge:${randomUUID()}`;
     let created;
     const createSession = (extra = {}) =>
-      call('POST', '/api/session', { title: sessionTitle, ...extra });
+      call('POST', '/api/session', {
+        title: sessionTitle,
+        permissions: HEADLESS_SESSION_PERMISSIONS,
+        ...extra,
+      });
     try {
       created = await createSession(useBridge ? { agent: SERVE_BRIDGE_AGENT } : {});
       if (useBridge && !created.ok) {
@@ -4319,6 +4479,9 @@ export async function serveChat({
     progressSignature = '';
     lastMsgId = null;
     partialChars = 0;
+    lastToolName = null;
+    lastToolState = null;
+    questionActiveSince.clear();
     let lastText = '';
     let stableCompleteKey = null;
     let consecutivePollFailures = 0;
@@ -4352,7 +4515,13 @@ export async function serveChat({
       const id =
         part.id || part.callID || part.toolCallId || part.callId || `part:${index}:${name}`;
       const input = (stateObj && (stateObj.input ?? stateObj.args)) ?? part.input ?? part.args ?? null;
-      return { id: String(id), name, state: String(state || ''), input };
+      const timeObj = part.time && typeof part.time === 'object' ? part.time : null;
+      const timeToken = timeObj
+        ? [timeObj.created, timeObj.ran, timeObj.completed, timeObj.updated]
+          .filter((value) => Number.isFinite(Number(value)))
+          .join('/')
+        : '';
+      return { id: String(id), name, state: String(state || ''), input, timeToken };
     };
     let streamKey = null;
     let textEmitted = 0;
@@ -4428,13 +4597,19 @@ export async function serveChat({
       let reasoningChars = 0;
       let toolSteps = 0;
       let assistantId = null;
+      const toolSignatures = [];
       for (const item of assistants) {
         const id = item.id || item.info?.id || null;
         if (id) assistantId = id;
         textChars += rawAssistantText(item).length;
         reasoningChars += rawAssistantReasoning(item).length;
         serveMessageParts(item).forEach((part, index) => {
-          if (serveToolPartInfo(part, index)) toolSteps += 1;
+          const info = serveToolPartInfo(part, index);
+          if (!info) return;
+          toolSteps += 1;
+          lastToolName = info.name;
+          lastToolState = info.state;
+          toolSignatures.push(`${info.id}:${info.state}${info.timeToken ? `:${info.timeToken}` : ''}`);
         });
       }
       const idle = serveIdleItem(ordered);
@@ -4445,7 +4620,7 @@ export async function serveChat({
         .map((item) => `${serveMessageKind(item)}:${item?.outcome || ''}:${item?.error || item?.info?.error ? 1 : 0}`)
         .join(',');
       const hasProgress = textChars > 0 || reasoningChars > 0 || toolSteps > 0;
-      const signature = `${assistantId || ''}|${assistants.length}|${textChars}|${reasoningChars}|${toolSteps}|${idle ? `idle:${idle.outcome || ''}` : ''}|${errorState ? 'error' : ''}|${statusKey}`;
+      const signature = `${assistantId || ''}|${assistants.length}|${textChars}|${reasoningChars}|${toolSteps}|${toolSignatures.join(',')}|${idle ? `idle:${idle.outcome || ''}` : ''}|${errorState ? 'error' : ''}|${statusKey}`;
       if (signature !== progressSignature) {
         progressSignature = signature;
         lastProgressAt = Date.now();
@@ -4455,6 +4630,34 @@ export async function serveChat({
       partialChars = textChars + reasoningChars;
       return hasProgress;
     };
+
+    const activeQuestionParts = (ordered) => {
+      const assistants = ordered.filter((item) => serveMessageKind(item) === 'assistant');
+      if (!assistants.length) return [];
+      const newest = assistants[assistants.length - 1];
+      const messageId = newest.id || newest.info?.id || null;
+      const active = [];
+      serveMessageParts(newest).forEach((part, index) => {
+        const info = serveToolPartInfo(part, index);
+        if (!info || String(info.name).toLowerCase() !== 'question') return;
+        const status = String(info.state || '').toLowerCase();
+        if (!ACTIVE_INTERACTIVE_TOOL_STATES.has(status)) return;
+        active.push({ ...info, status, messageId });
+      });
+      return active;
+    };
+    const questionBlockedError = (entry) => new OpenBridgeError(
+      `opencode serve built-in "${entry.name}" tool is waiting for interactive input (status: ${entry.status})`,
+      {
+        code: 'SERVE_TOOL_BLOCKED',
+        tool: entry.name,
+        toolStatus: entry.status,
+        lastMessageId: entry.messageId || lastMsgId,
+        partialChars,
+        phase: progressStarted ? 'mid_stream' : 'first_progress',
+        elapsedMs: pollStartedAt === null ? 0 : Math.max(0, Date.now() - pollStartedAt),
+      },
+    );
     const assertNotStalled = () => {
       const now = Date.now();
       if (pollStartedAt === null || now >= deadline) return;
@@ -4463,10 +4666,14 @@ export async function serveChat({
       const idleMs = Math.max(0, now - lastProgressAt);
       if (idleMs < timeoutMsForPhase) return;
       logServeDiagnostic('stalled', phase, idleMs);
+      const safeTool = lastToolName
+        ? `${String(lastToolName).replace(/[^\w.:/-]/g, '?').slice(0, 64)}${lastToolState ? `/${String(lastToolState).replace(/[^\w.:-]/g, '?').slice(0, 32)}` : ''}`
+        : '';
+      const toolSuffix = safeTool ? ` (last tool: ${safeTool})` : '';
       const error = new OpenBridgeError(
         phase === 'first_progress'
-          ? `opencode serve stalled before first output after ${timeoutMsForPhase}ms`
-          : `opencode serve stopped progressing after ${timeoutMsForPhase}ms`,
+          ? `opencode serve stalled before first output after ${timeoutMsForPhase}ms${toolSuffix}`
+          : `opencode serve stopped progressing after ${timeoutMsForPhase}ms${toolSuffix}`,
         {
           code: 'SERVE_STALLED',
           phase,
@@ -4475,6 +4682,8 @@ export async function serveChat({
           timeoutMs: timeoutMsForPhase,
           lastMessageId: lastMsgId,
           partialChars,
+          lastToolName,
+          lastToolState,
         },
       );
       throw error;
@@ -4490,7 +4699,7 @@ export async function serveChat({
           `[openbridge] opencode serve ${modelId} finished after ${Math.round(elapsed / 1000)}s with a text-only reply and no <openbridge_tool_call> tool calls`,
         );
       }
-      return payload;
+      return modelMismatch ? { ...payload, modelMismatch } : payload;
     };
     while (Date.now() < deadline) {
       checkCancelled();
@@ -4510,6 +4719,24 @@ export async function serveChat({
             undefined,
             Math.min(Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 ? requestTimeoutMs : 5000, 5000),
           );
+          if (!listedNow.ok) {
+            const message = `opencode serve could not list messages after bridge tool call (HTTP ${listedNow.status})`;
+            log(`[openbridge] ${message}`);
+            throw new OpenBridgeError(message, {
+              code: 'SERVE_POLL_FAILED',
+              errorStatus: listedNow.status,
+              hint: listedNow.text ? String(listedNow.text).slice(0, 200) : undefined,
+            });
+          }
+          if (!listedNow.json || typeof listedNow.json !== 'object') {
+            const message = 'opencode serve returned non-JSON message list after bridge tool call';
+            log(`[openbridge] ${message}`);
+            throw new OpenBridgeError(message, {
+              code: 'SERVE_POLL_FAILED',
+              errorStatus: listedNow.status,
+              hint: listedNow.text ? String(listedNow.text).slice(0, 200) : undefined,
+            });
+          }
           const itemsNow = Array.isArray(listedNow.json?.data)
             ? listedNow.json.data
             : Array.isArray(listedNow.json)
@@ -4522,7 +4749,8 @@ export async function serveChat({
             if (reportedModel) modelId = reportedModel;
           }
         } catch (err) {
-          if (err && err.code === 'SERVE_CANCELLED') throw err;
+          if (err && (err.code === 'SERVE_CANCELLED' || err.code === 'SERVE_POLL_FAILED')) throw err;
+          log(`[openbridge] opencode serve message poll after bridge tool call failed: ${err?.message || err}`);
         }
         const served = parseServeToolCalls(narration || '', allowedTools);
         // Calls can also arrive while the final narration request is in flight.
@@ -4580,6 +4808,50 @@ export async function serveChat({
       updateProgress(ordered);
       const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
+
+      // OpenCode's built-in question tool creates a session form and waits for
+      // an interactive answer. Headless sessions cannot answer it: cancel the
+      // form so the model can continue, and fail fast with a typed error if a
+      // question part still stays active after a short grace window.
+      const activeQuestions = activeQuestionParts(ordered);
+      if (activeQuestions.length) {
+        const forms = await listQuestionForms(sessionId);
+        let cancelledAny = false;
+        for (const form of forms) {
+          if (questionFormCancels >= MAX_QUESTION_FORM_CANCELS) break;
+          if (await cancelQuestionForm(sessionId, form.id)) {
+            questionFormCancels += 1;
+            cancelledAny = true;
+            log(`[openbridge] opencode serve auto-cancelled OpenCode question form ${form.id}`);
+          }
+        }
+        if (cancelledAny) {
+          questionActiveSince.clear();
+          assertNotStalled();
+          continue;
+        }
+        if (questionFormCancels >= MAX_QUESTION_FORM_CANCELS) {
+          throw questionBlockedError(activeQuestions[0]);
+        }
+        const now = Date.now();
+        const activeIds = new Set(activeQuestions.map((entry) => entry.id));
+        for (const key of [...questionActiveSince.keys()]) {
+          if (!activeIds.has(key)) questionActiveSince.delete(key);
+        }
+        for (const entry of activeQuestions) {
+          const since = questionActiveSince.get(entry.id);
+          if (since === undefined) {
+            questionActiveSince.set(entry.id, now);
+            continue;
+          }
+          if (now - since >= interactiveGraceMs) {
+            throw questionBlockedError(entry);
+          }
+        }
+        assertNotStalled();
+        continue;
+      }
+      if (questionActiveSince.size) questionActiveSince.clear();
 
       // Surface a pending permission before terminal/empty evaluation so it
       // becomes a clear rejection error rather than SERVE_EMPTY_ANSWER.
