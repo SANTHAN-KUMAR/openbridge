@@ -16,7 +16,7 @@ Zero config. Zero runtime dependencies. Zero keys to paste.
 [![License: MIT](https://img.shields.io/badge/license-MIT-0066ff.svg)](LICENSE)
 [![Runtime dependencies](https://img.shields.io/badge/runtime%20deps-0-d97757.svg)](#design-constraints)
 
-[Website](https://d-kavinraja.github.io/openbridge/) · [Installation](docs/installation.md) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Website](https://d-kavinraja.github.io/openbridge/) · [Installation](docs/installation.md) · [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 
 </div>
 
