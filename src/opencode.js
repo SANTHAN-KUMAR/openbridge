@@ -430,11 +430,31 @@ export function readJsoncFile(path) {
   }
 }
 
-function firstExisting(paths) {
+/**
+ * Pick the first candidate whose JSON content is a readable object. Preserve
+ * precedence order, and return the first existing path with a null value when
+ * every existing candidate is malformed/unreadable so diagnostics can still
+ * identify the file that needs repair.
+ */
+function firstValidJsonCandidate(paths) {
+  let firstExistingPath = null;
   for (const p of paths) {
-    if (p && existsSync(p)) return p;
+    if (!p || !existsSync(p)) continue;
+    if (firstExistingPath === null) firstExistingPath = p;
+    const value = readJsonFile(p);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return { path: p, value };
+    }
   }
-  return null;
+  return { path: firstExistingPath, value: null };
+}
+
+function existingCandidates(paths) {
+  const out = [];
+  for (const p of paths) {
+    if (p && !out.includes(p) && existsSync(p)) out.push(p);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -561,39 +581,46 @@ const defaultLoadSqlite = () => createRequire(import.meta.url)('node:sqlite');
 
 export function inspectOpencodeDbAuth({ homedir = osHomedir(), env = process.env, platform = process.platform, loadSqlite = defaultLoadSqlite } = {}) {
   const dirs = candidateDirs({ homedir, env, platform });
-  const dbPath = firstExisting(dirs.data.map((d) => join(d, 'opencode.db')));
-  if (!dbPath) return { dbPath: null, status: 'missing', auth: {}, error: null };
+  const candidates = existingCandidates(dirs.data.map((d) => join(d, 'opencode.db')));
+  if (!candidates.length) return { dbPath: null, status: 'missing', auth: {}, error: null };
   let sqlite;
   try {
     sqlite = loadSqlite();
   } catch (err) {
     const msg = err?.message || String(err || 'node:sqlite unavailable');
     const unavailable = err?.code === 'ERR_UNKNOWN_BUILTIN_MODULE' || err?.code === 'MODULE_NOT_FOUND' || /node:sqlite/.test(msg);
-    return { dbPath, status: unavailable ? 'sqlite-unavailable' : 'parse-error', auth: {}, error: msg };
+    return { dbPath: candidates[0], status: unavailable ? 'sqlite-unavailable' : 'parse-error', auth: {}, error: msg };
   }
-  if (!sqlite?.DatabaseSync) return { dbPath, status: 'sqlite-unavailable', auth: {}, error: 'node:sqlite DatabaseSync unavailable' };
-  let db;
-  try {
-    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
-    const rows = db.prepare('SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY time_updated DESC').all();
-    const auth = {};
-    let parseErrors = 0;
-    for (const row of rows || []) {
-      const pid = typeof row.integration_id === 'string' ? row.integration_id : '';
-      if (!pid || auth[pid]) continue;
-      let entry = row.value;
-      if (typeof entry === 'string') {
-        try { entry = JSON.parse(entry); } catch { parseErrors += 1; continue; }
+  if (!sqlite?.DatabaseSync) return { dbPath: candidates[0], status: 'sqlite-unavailable', auth: {}, error: 'node:sqlite DatabaseSync unavailable' };
+  let firstError = null;
+  for (const dbPath of candidates) {
+    let db;
+    try {
+      db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+      const rows = db.prepare('SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY time_updated DESC').all();
+      const auth = {};
+      let parseErrors = 0;
+      for (const row of rows || []) {
+        const pid = typeof row.integration_id === 'string' ? row.integration_id : '';
+        if (!pid || auth[pid]) continue;
+        let entry = row.value;
+        if (typeof entry === 'string') {
+          try { entry = JSON.parse(entry); } catch { parseErrors += 1; continue; }
+        }
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) auth[pid] = entry;
       }
-      if (entry && typeof entry === 'object' && !Array.isArray(entry)) auth[pid] = entry;
+      if (!Object.keys(auth).length && parseErrors > 0) {
+        if (!firstError) firstError = { dbPath, error: 'invalid credential JSON in opencode.db' };
+        continue;
+      }
+      return { dbPath, status: Object.keys(auth).length ? 'ok' : 'empty', auth, error: null };
+    } catch (err) {
+      if (!firstError) firstError = { dbPath, error: err?.message || String(err) };
+    } finally {
+      if (db) { try { db.close(); } catch { /* ignore */ } }
     }
-    if (!Object.keys(auth).length && parseErrors > 0) return { dbPath, status: 'parse-error', auth: {}, error: 'invalid credential JSON in opencode.db' };
-    return { dbPath, status: Object.keys(auth).length ? 'ok' : 'empty', auth, error: null };
-  } catch (err) {
-    return { dbPath, status: 'parse-error', auth: {}, error: err?.message || String(err) };
-  } finally {
-    if (db) { try { db.close(); } catch { /* ignore */ } }
   }
+  return { dbPath: firstError.dbPath, status: 'parse-error', auth: {}, error: firstError.error };
 }
 
 export function readOpencodeDbAuth(opts = {}) {
@@ -633,19 +660,22 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
   homedir ??= resolveHomedir(env);
   const dirs = candidateDirs({ homedir, env, platform });
 
-  const authPath =
-    firstExisting([firstEnv(env, ['OPENCODE_AUTH_JSON']), ...dirs.data.map((d) => join(d, 'auth.json'))]) || null;
+  const authCandidate = firstValidJsonCandidate([
+    firstEnv(env, ['OPENCODE_AUTH_JSON']),
+    ...dirs.data.map((d) => join(d, 'auth.json')),
+  ]);
+  const authPath = authCandidate.path;
   const loadedConfigs = loadOpenCodeConfigs({ homedir, env, platform, cwd });
   const configPaths = loadedConfigs.paths;
   const configPath = configPaths.length ? configPaths[configPaths.length - 1] : null;
-  const modelsPath =
-    firstExisting([
-      firstEnv(env, ['OPENCODE_MODELS_PATH']),
-      ...dirs.cache.map((d) => join(d, 'models.json')),
-      ...dirs.data.map((d) => join(d, 'models.json')),
-    ]) || null;
+  const modelsCandidate = firstValidJsonCandidate([
+    firstEnv(env, ['OPENCODE_MODELS_PATH']),
+    ...dirs.cache.map((d) => join(d, 'models.json')),
+    ...dirs.data.map((d) => join(d, 'models.json')),
+  ]);
+  const modelsPath = modelsCandidate.path;
 
-  const fileAuth = authPath ? readJsonFile(authPath) : null;
+  const fileAuth = authCandidate.value;
   const dbResult = inspectOpencodeDbAuth({ homedir, env, platform, ...(loadSqlite ? { loadSqlite } : {}) });
   const dbAuth = dbResult.auth;
   const auth = { ...(fileAuth && typeof fileAuth === 'object' && !Array.isArray(fileAuth) ? fileAuth : {}) };
@@ -656,7 +686,7 @@ export function findOpenCode({ homedir, env = process.env, platform = process.pl
     authSources[pid] = 'db';
   }
   const config = loadedConfigs.config;
-  const modelsCache = modelsPath ? readJsonFile(modelsPath) : null;
+  const modelsCache = modelsCandidate.value;
 
   return {
     found: Boolean(authPath || configPath || dbResult.dbPath || Object.keys(dbAuth).length),

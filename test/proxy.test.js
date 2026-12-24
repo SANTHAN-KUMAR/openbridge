@@ -5868,6 +5868,112 @@ test('discovery: UTF-8 BOM is accepted in auth, models cache, and JSONC config f
   assert.equal(readOpenbridgeState(stateOpts).sessions['sess-bom'].model, 'claude-code/opencode/big-pickle');
 });
 
+test('discovery: corrupt earlier auth and models candidates fall back to valid later files', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'openbridge-fallback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  await mkdir(home, { recursive: true });
+  const dataLater = join(root, 'data-later');
+  const cacheFirst = join(root, 'cache-first');
+  await mkdir(join(dataLater, 'opencode'), { recursive: true });
+  await mkdir(join(cacheFirst, 'opencode'), { recursive: true });
+
+  const corruptAuth = join(root, 'corrupt-auth.json');
+  const validAuth = join(dataLater, 'opencode', 'auth.json');
+  await writeFile(corruptAuth, '{"opencode": ');
+  await writeFile(validAuth, JSON.stringify({ opencode: { type: 'api', key: 'valid-fallback-auth-key' } }));
+
+  const authDiscovery = findOpenCode({
+    homedir: home,
+    env: { OPENCODE_AUTH_JSON: corruptAuth, XDG_DATA_HOME: dataLater },
+    platform: 'linux',
+    cwd: root,
+  });
+  assert.equal(authDiscovery.authPath, validAuth);
+  assert.equal(authDiscovery.auth.opencode.key, 'valid-fallback-auth-key');
+
+  const corruptModels = join(cacheFirst, 'opencode', 'models.json');
+  const validModels = join(dataLater, 'opencode', 'models.json');
+  await writeFile(corruptModels, '{"opencode": ');
+  await writeFile(validModels, JSON.stringify({ opencode: { id: 'opencode', models: { m1: { id: 'm1' } } } }));
+
+  const modelsDiscovery = findOpenCode({
+    homedir: home,
+    env: { XDG_CACHE_HOME: cacheFirst, XDG_DATA_HOME: dataLater },
+    platform: 'linux',
+    cwd: root,
+  });
+  assert.equal(modelsDiscovery.modelsPath, validModels);
+  assert.equal(modelsDiscovery.modelsCache.opencode.id, 'opencode');
+
+  // With no valid fallback, retain the corrupt candidate path for diagnostics.
+  const onlyCorrupt = findOpenCode({
+    homedir: home,
+    env: { OPENCODE_AUTH_JSON: corruptAuth, OPENCODE_MODELS_PATH: corruptModels },
+    platform: 'linux',
+    cwd: root,
+  });
+  assert.equal(onlyCorrupt.authPath, corruptAuth);
+  assert.deepEqual(onlyCorrupt.auth, {});
+  assert.equal(onlyCorrupt.modelsPath, corruptModels);
+  assert.equal(onlyCorrupt.modelsCache, null);
+});
+
+test('discovery: corrupt earlier opencode.db falls back to valid later database', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'openbridge-db-fallback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  await mkdir(home, { recursive: true });
+  const dataFirst = join(root, 'data-first');
+  const dataLater = join(root, 'data-later');
+  await mkdir(join(dataFirst, 'opencode'), { recursive: true });
+  await mkdir(join(dataLater, 'opencode'), { recursive: true });
+  const corruptDb = join(dataFirst, 'opencode', 'opencode.db');
+  const validDb = join(dataLater, 'opencode', 'opencode.db');
+  await writeFile(corruptDb, 'not a sqlite database');
+  await writeFile(validDb, 'fake valid sqlite placeholder');
+
+  const opened = [];
+  const loadSqlite = () => ({
+    DatabaseSync: class {
+      constructor(path) {
+        opened.push(path);
+        if (path === corruptDb) throw new Error('file is not a database');
+      }
+      prepare() {
+        return { all: () => [{ integration_id: 'opencode', value: JSON.stringify({ type: 'api', key: 'valid-fallback-db-key' }) }] };
+      }
+      close() {}
+    },
+  });
+
+  const discovery = findOpenCode({
+    homedir: home,
+    env: { XDG_DATA_HOME: dataFirst, OPENCODE_HOME: dataLater },
+    platform: 'linux',
+    cwd: root,
+    loadSqlite,
+  });
+  assert.equal(discovery.dbPath, validDb);
+  assert.equal(discovery.dbAuthStatus, 'ok');
+  assert.equal(discovery.dbAuthError, null);
+  assert.equal(discovery.authSources.opencode, 'db');
+  assert.equal(discovery.auth.opencode.key, 'valid-fallback-db-key');
+  assert.deepEqual(opened, [corruptDb, validDb]);
+
+  // With no valid fallback, preserve the first corrupt DB path and parse error.
+  const onlyCorrupt = findOpenCode({
+    homedir: home,
+    env: { XDG_DATA_HOME: dataFirst },
+    platform: 'linux',
+    cwd: root,
+    loadSqlite,
+  });
+  assert.equal(onlyCorrupt.dbPath, corruptDb);
+  assert.equal(onlyCorrupt.dbAuthStatus, 'parse-error');
+  assert.match(onlyCorrupt.dbAuthError, /file is not a database/);
+});
+
 test('cli & runner: -r=<id> sets resume mode, missing/empty flag values emit clean usage errors, malformed model URI returns 400', async (t) => {
   assert.equal(hasResumeFlag(['-r=11111111-1111-4111-8111-111111111111']), true);
   assert.equal(hasResumeFlag(['--resume=abc']), true);
