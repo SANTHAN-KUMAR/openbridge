@@ -1,0 +1,3 @@
+# Default ownership for repository paths. GitHub enforces required reviews only
+# when branch protection is configured to use CODEOWNERS.
+* @d-kavinraja

@@ -3,6 +3,9 @@
 Thanks for helping. OpenBridge is a small, zero-dependency bridge between two
 CLIs; the best contributions are focused, tested, and easy to review.
 
+By participating, please follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Ground rules
 
 - **Zero runtime dependencies.** Use Node built-ins only. Dev-only tooling
@@ -77,7 +80,8 @@ tarball attached to GitHub Releases. Anything under `assets/`, `docs/`,
 
 ## Coding style
 
-- ES modules, two-space indent, single quotes, semicolons.
+- ES modules, two-space indent, single quotes, semicolons. Editor settings
+  follow [`.editorconfig`](.editorconfig).
 - Add new behavior as small, focused helpers with tests; keep functions narrow
   rather than growing large ones. The protocol-boundary modules (`src/proxy.js`,
   `src/opencode.js`) are intentionally large (see "Small, single-purpose modules"
