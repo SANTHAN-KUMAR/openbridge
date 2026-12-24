@@ -188,7 +188,9 @@ Maintainers only:
    later.
 5. Pages deploys automatically from `website/` on `main`.
 
-Workflow action SHA pinning is tracked separately in issue #31.
+Workflow actions are pinned to full commit SHAs with version comments and kept up
+to date by Dependabot (`.github/dependabot.yml`). Remaining CI and test-hygiene work
+is tracked separately in issue #31.
 
 ## Security
 
