@@ -1,6 +1,6 @@
 {
   "name": "openbridge",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Zero-config gateway that runs Claude Code on your local OpenCode models, with live /model switching, per-session memory and silent provider failover.",
   "type": "module",
   "bin": {

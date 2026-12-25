@@ -2111,7 +2111,7 @@ test('autoModeCompatibilityWarning and ui.summary autoModeNote reflect lane capa
   const chunks = [];
   const ui = createPreflight({ enabled: false, stream: { write: (s) => chunks.push(s) } });
   ui.summary({
-    installation: { installed: true, version: '0.2.2' },
+    installation: { installed: true, version: '0.2.3' },
     catalog: { total: 10, free: 2 },
     session: { mode: 'new', model: 'claude-code/opencode/iceman-free' },
     autoModeNote: 'unavailable (non-Claude lane; use shift+tab or acceptEdits)',
