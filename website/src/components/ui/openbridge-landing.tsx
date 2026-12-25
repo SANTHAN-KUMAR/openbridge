@@ -528,6 +528,33 @@ function CopyButton({ text, label }: { text: string; label?: string }) {
   )
 }
 
+/* Provider marks. The glyphs are inlined from @lobehub/icons (MIT) rather than imported: the
+   package's brand root attaches Avatar/Combine to its default export, so tree-shaking cannot
+   drop the @lobehub/ui chain and a static page would carry it whole. Four paths ship instead. */
+type Brand = "claude" | "opencode" | "zhipu" | "nvidia"
+const BRAND_PATHS: Record<Brand, string> = {
+  claude:
+    "M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z",
+  opencode: "M16 6H8v12h8V6zm4 16H4V2h16v20z",
+  zhipu:
+    "M11.991 23.503a.24.24 0 00-.244.248.24.24 0 00.244.249.24.24 0 00.245-.249.24.24 0 00-.22-.247l-.025-.001zM9.671 5.365a1.697 1.697 0 011.099 2.132l-.071.172-.016.04-.018.054c-.07.16-.104.32-.104.498-.035.71.47 1.279 1.186 1.314h.366c1.309.053 2.338 1.173 2.286 2.523-.052 1.332-1.152 2.38-2.478 2.327h-.174c-.715.018-1.274.64-1.239 1.368 0 .124.018.23.053.337.209.373.54.658.96.8.75.23 1.517-.125 1.9-.782l.018-.035c.402-.64 1.17-.96 1.92-.711.854.284 1.378 1.226 1.099 2.167a1.661 1.661 0 01-2.077 1.102 1.711 1.711 0 01-.907-.711l-.017-.035c-.2-.323-.463-.58-.851-.711l-.056-.018a1.646 1.646 0 00-1.954.746 1.66 1.66 0 01-1.065.764 1.677 1.677 0 01-1.989-1.279c-.209-.906.332-1.83 1.257-2.043a1.51 1.51 0 01.296-.035h.018c.68-.071 1.151-.622 1.116-1.333a1.307 1.307 0 00-.227-.693 2.515 2.515 0 01-.366-1.403 2.39 2.39 0 01.366-1.208c.14-.195.21-.444.227-.693.018-.71-.506-1.261-1.186-1.332l-.07-.018a1.43 1.43 0 01-.299-.07l-.05-.019a1.7 1.7 0 01-1.047-2.114 1.68 1.68 0 012.094-1.101zm-5.575 10.11c.26-.264.639-.367.994-.27.355.096.633.379.728.74.095.362-.007.748-.267 1.013-.402.41-1.053.41-1.455 0a1.062 1.062 0 010-1.482zm14.845-.294c.359-.09.738.024.992.297.254.274.344.665.237 1.025-.107.36-.396.634-.756.718-.551.128-1.1-.22-1.23-.781a1.05 1.05 0 01.757-1.26zm-.064-4.39c.314.32.49.753.49 1.206 0 .452-.176.886-.49 1.206-.315.32-.74.5-1.185.5-.444 0-.87-.18-1.184-.5a1.727 1.727 0 010-2.412 1.654 1.654 0 012.369 0zm-11.243.163c.364.484.447 1.128.218 1.691a1.665 1.665 0 01-2.188.923c-.855-.36-1.26-1.358-.907-2.228a1.68 1.68 0 011.33-1.038c.593-.08 1.183.169 1.547.652zm11.545-4.221c.368 0 .708.2.892.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.892.524c-.568 0-1.03-.47-1.03-1.048 0-.579.462-1.048 1.03-1.048zm-14.358 0c.368 0 .707.2.891.524.184.324.184.724 0 1.048a1.026 1.026 0 01-.891.524c-.569 0-1.03-.47-1.03-1.048 0-.579.461-1.048 1.03-1.048zm10.031-1.475c.925 0 1.675.764 1.675 1.706s-.75 1.705-1.675 1.705-1.674-.763-1.674-1.705c0-.942.75-1.706 1.674-1.706zm-2.626-.684c.362-.082.653-.356.761-.718a1.062 1.062 0 00-.238-1.028 1.017 1.017 0 00-.996-.294c-.547.14-.881.7-.752 1.257.13.558.675.907 1.225.783zm0 16.876c.359-.087.644-.36.75-.72a1.062 1.062 0 00-.237-1.019 1.018 1.018 0 00-.985-.301 1.037 1.037 0 00-.762.717c-.108.361-.017.754.239 1.028.245.263.606.377.953.305l.043-.01zM17.19 3.5a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64a.631.631 0 00-.628.64c0 .355.28.64.628.64zm-10.38 0a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64a.631.631 0 00-.628.64c0 .355.279.64.628.64zm-5.182 7.852a.631.631 0 00-.628.64c0 .354.28.639.628.639a.63.63 0 00.627-.606l.001-.034a.62.62 0 00-.628-.64zm5.182 9.13a.631.631 0 00-.628.64c0 .355.279.64.628.64a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm10.38.018a.631.631 0 00-.628.64c0 .355.28.64.628.64a.631.631 0 00.628-.64c0-.355-.279-.64-.628-.64zm5.182-9.148a.631.631 0 00-.628.64c0 .354.279.639.628.639a.631.631 0 00.628-.64c0-.355-.28-.64-.628-.64zm-.384-4.992a.24.24 0 00.244-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249c0 .142.122.249.244.249zM11.991.497a.24.24 0 00.245-.248A.24.24 0 0011.99 0a.24.24 0 00-.244.249c0 .133.108.236.223.247l.021.001zM2.011 6.36a.24.24 0 00.245-.249.24.24 0 00-.244-.249.24.24 0 00-.244.249.24.24 0 00.244.249zm0 11.263a.24.24 0 00-.243.248.24.24 0 00.244.249.24.24 0 00.244-.249.252.252 0 00-.244-.248zm19.995-.018a.24.24 0 00-.245.248.24.24 0 00.245.25.24.24 0 00.244-.25.252.252 0 00-.244-.248z",
+  nvidia:
+    "M10.212 8.976V7.62c.127-.01.256-.017.388-.021 3.596-.117 5.957 3.184 5.957 3.184s-2.548 3.647-5.282 3.647a3.227 3.227 0 01-1.063-.175v-4.109c1.4.174 1.681.812 2.523 2.258l1.873-1.627a4.905 4.905 0 00-3.67-1.846 6.594 6.594 0 00-.729.044m0-4.476v2.025c.13-.01.259-.019.388-.024 5.002-.174 8.261 4.226 8.261 4.226s-3.743 4.69-7.643 4.69c-.338 0-.675-.031-1.007-.092v1.25c.278.038.558.057.838.057 3.629 0 6.253-1.91 8.794-4.169.421.347 2.146 1.193 2.501 1.564-2.416 2.083-8.048 3.763-11.24 3.763-.308 0-.603-.02-.894-.048V19.5H24v-15H10.21zm0 9.756v1.068c-3.356-.616-4.287-4.21-4.287-4.21a7.173 7.173 0 014.287-2.138v1.172h-.005a3.182 3.182 0 00-2.502 1.178s.615 2.276 2.507 2.931m-5.961-3.3c1.436-1.935 3.604-3.148 5.961-3.336V6.523C5.81 6.887 2 10.723 2 10.723s2.158 6.427 8.21 7.015v-1.166C5.77 16 4.25 10.958 4.25 10.958h-.002z",
+}
+function BrandMark({ brand }: { brand: Brand }) {
+  return (
+    <svg className="ob-brand" viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" focusable="false">
+      <path d={BRAND_PATHS[brand]} />
+    </svg>
+  )
+}
+/** Which provider a model string belongs to, for the session rows. opencode-go rides the
+    OpenCode mark: it is the same provider surface, just billed through the go plan. */
+function brandOf(model: string): Brand {
+  if (model.startsWith("nvidia")) return "nvidia"
+  return "opencode"
+}
+
 /* ---- specimen 01: the local gateway, one command ---- */
 const GATEWAY_STEPS: [string, string][] = [
   ["[gateway]", "listening 127.0.0.1:<port>"],
@@ -569,24 +596,37 @@ function GatewaySpecimen() {
         </div>
         <div className="ob-flow">
           <div className="ob-node">
-            <strong>Claude Code</strong>
-            <span>/v1/messages</span>
+            <div className="ob-gutter">
+              <BrandMark brand="claude" />
+            </div>
+            <div className="ob-node-body">
+              <strong>Claude Code</strong>
+              <span>/v1/messages</span>
+            </div>
           </div>
           <div className="ob-wire" aria-hidden="true">
             <i />
             <i />
           </div>
           <div className="ob-node ob-node-mid">
-            <strong>127.0.0.1 proxy</strong>
-            <span>translate · route · SSE</span>
+            <div className="ob-gutter" />
+            <div className="ob-node-body">
+              <strong>127.0.0.1 proxy</strong>
+              <span>translate · route · SSE</span>
+            </div>
           </div>
           <div className="ob-wire" aria-hidden="true">
             <i />
             <i />
           </div>
           <div className="ob-node">
-            <strong>OpenCode providers</strong>
-            <span>auth.json · models.dev</span>
+            <div className="ob-gutter">
+              <BrandMark brand="opencode" />
+            </div>
+            <div className="ob-node-body">
+              <strong>OpenCode providers</strong>
+              <span>auth.json · models.dev</span>
+            </div>
           </div>
         </div>
         <button type="button" className="ob-mini ob-run" onClick={run} disabled={running}>
@@ -617,7 +657,10 @@ function SessionRow({ id, model, onSwitch, wrote }: { id: string; model: string;
           Switch model
         </button>
       </div>
-      <code className="ob-model">{model}</code>
+      <span className="ob-model-line">
+        <BrandMark brand={brandOf(model)} />
+        <code className="ob-model">{model}</code>
+      </span>
     </div>
   )
 }
@@ -690,7 +733,7 @@ function FailoverSpecimen() {
             const state = down ? "401" : active ? "200" : "idle"
             return (
               <div className={"ob-provider" + (down ? " is-down" : active ? " is-active" : "")} key={p.name}>
-                <span className="ob-pdot" aria-hidden="true" />
+                <BrandMark brand={brandOf(p.name)} />
                 <span className="ob-pname">{p.name}</span>
                 <span className="ob-pmodel">{p.model}</span>
                 <span className="ob-pstate">{state}</span>
