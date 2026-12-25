@@ -18,6 +18,7 @@ import {
   createAnthropicSseSink,
   createDsmlStripper,
   createThinkStripper,
+  detectAutoModeRequest,
   foldInlineSystemMessages,
   openaiToAnthropic,
   parseSseEvents,
@@ -25,7 +26,8 @@ import {
   stripDsmlTags,
   stripThinkTags,
 } from '../src/proxy.js';
-import { missingContextWindowNote } from '../src/runner.js';
+import { autoModeCompatibilityWarning, missingContextWindowNote } from '../src/runner.js';
+import { createPreflight } from '../src/ui.js';
 import {
   createServeToolBridge,
   MAX_PENDING_CALLS,
@@ -1925,4 +1927,187 @@ test('non-free OpenCode models receive the native tool bridge', async (t) => {
   });
   assert.ok(res.status >= 400);
   assert.ok(gotBridge && typeof gotBridge.ensureStarted === 'function', 'the proxy tool bridge is passed to serveChat');
+});
+
+// ---------------------------------------------------------------------------
+// 8. Issue #213: Auto Mode safety-check detection, once-per-launch warning,
+//    launch/doctor visibility
+// ---------------------------------------------------------------------------
+
+test('detectAutoModeRequest recognizes safeguards body and auto-mode anthropic-beta headers', () => {
+  assert.deepEqual(detectAutoModeRequest({ headers: {} }, { messages: [] }), {
+    requested: false,
+    hasBodySafeguards: false,
+    hasBetaFlag: false,
+  });
+  assert.deepEqual(detectAutoModeRequest({ headers: {} }, { safeguards: { tool_use_id: 'tu_1' } }), {
+    requested: true,
+    hasBodySafeguards: true,
+    hasBetaFlag: false,
+  });
+  assert.deepEqual(
+    detectAutoModeRequest({ headers: { 'anthropic-beta': 'prompt-caching-2024-07-31, dangerous-tool-use-2026-09-03' } }, {}),
+    { requested: true, hasBodySafeguards: false, hasBetaFlag: true },
+  );
+  assert.deepEqual(
+    detectAutoModeRequest({ headers: { 'anthropic-beta': 'evaluate-safeguards-2026-11-21' } }, {}),
+    { requested: true, hasBodySafeguards: false, hasBetaFlag: true },
+  );
+  assert.equal(
+    detectAutoModeRequest({ headers: { 'anthropic-beta': 'interleaved-thinking-2025-05-14' } }, {}).requested,
+    false,
+  );
+});
+
+test('serve and OpenAI lanes log and warn once per launch on Auto Mode safeguards requests', async (t) => {
+  const logs = [];
+  const warns = [];
+  const upstream = await startServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_1',
+          model: 'laguna-xs-2.1',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 2 },
+        }),
+      );
+    });
+  });
+  t.after(() => upstream.close());
+
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'tok', compat: 'openai', integrationID: 'opencode', viaServe: true }],
+      ['nvidia', { baseUrl: `http://127.0.0.1:${portOf(upstream)}`, token: 'tok', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [
+      { id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true },
+      { id: 'nvidia/laguna-xs-2.1', provider: 'nvidia', modelId: 'laguna-xs-2.1' },
+    ],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'ok', modelId: 'iceman-free', sessionId: 'ses_auto_1' }),
+    logger: (m) => logs.push(m),
+    warn: (m) => warns.push(m),
+  });
+  t.after(() => proxy.close());
+
+  const autoReq = (model) =>
+    request(proxy.port, {
+      body: { model, max_tokens: 16, safeguards: { tool_use_id: 'tu_1' }, messages: [{ role: 'user', content: 'run ls' }] },
+      headers: { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' },
+    });
+
+  // First Auto Mode request (serve lane) triggers one log + one warn.
+  const r1 = await autoReq('claude-code/opencode/iceman-free');
+  assert.equal(r1.status, 200);
+  // Second request (OpenAI translation lane) must NOT repeat the warning.
+  const r2 = await autoReq('claude-code/nvidia/laguna-xs-2.1');
+  assert.equal(r2.status, 200);
+
+  const autoLogs = logs.filter((m) => /Auto Mode/i.test(m));
+  assert.equal(autoLogs.length, 1, `expected 1 auto-mode log, got: ${JSON.stringify(autoLogs)}`);
+  assert.match(autoLogs[0], /claude-code\/opencode\/iceman-free/);
+  assert.match(autoLogs[0], /acceptEdits|shift\+tab/i);
+  assert.equal(warns.filter((m) => /Auto Mode/i.test(m)).length, 1);
+});
+
+test('Auto Mode warning respects setQuiet(true) on stderr while still logging via logger', async (t) => {
+  const logs = [];
+  const warns = [];
+  const proxy = await startProxy({
+    providers: new Map([
+      ['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'tok', compat: 'openai', integrationID: 'opencode', viaServe: true }],
+    ]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async () => ({ text: 'ok', modelId: 'iceman-free', sessionId: 'ses_auto_2' }),
+    logger: (m) => logs.push(m),
+    warn: (m) => warns.push(m),
+  });
+  t.after(() => proxy.close());
+  proxy.setQuiet(true);
+
+  const res = await request(proxy.port, {
+    body: { model: 'claude-code/opencode/iceman-free', max_tokens: 16, messages: [{ role: 'user', content: 'run ls' }] },
+    headers: { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(logs.filter((m) => /Auto Mode/i.test(m)).length, 1);
+  assert.equal(warns.length, 0, 'stderr warn suppressed when interactive TUI owns terminal');
+});
+
+test('native Anthropic Claude relay emits zero Auto Mode warnings', async (t) => {
+  const logs = [];
+  const warns = [];
+  const upstream = await startServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  t.after(() => upstream.close());
+
+  const proxy = await startProxy({
+    baseUrl: `http://127.0.0.1:${portOf(upstream)}`,
+    token: 'tok',
+    model: 'claude-sonnet-5',
+    haikuModel: 'claude-sonnet-5',
+    allowNativeAnthropic: true,
+    logger: (m) => logs.push(m),
+    warn: (m) => warns.push(m),
+  });
+  t.after(() => proxy.close());
+
+  const res = await request(proxy.port, {
+    body: { model: 'claude-sonnet-5', max_tokens: 16, safeguards: { tool_use_id: 'tu_1' }, messages: [{ role: 'user', content: 'hi' }] },
+    headers: { 'anthropic-version': '2023-06-01', 'anthropic-beta': 'dangerous-tool-use-2026-09-03' },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(logs.filter((m) => /Auto Mode/i.test(m)).length, 0);
+  assert.equal(warns.length, 0);
+});
+
+test('autoModeCompatibilityWarning and ui.summary autoModeNote reflect lane capability', () => {
+  assert.equal(
+    autoModeCompatibilityWarning({
+      model: 'claude-code/anthropic/claude-sonnet-4-5',
+      anthropicNative: true,
+      viaServe: false,
+      protocol: 'anthropic-messages',
+    }),
+    null,
+  );
+  const serveWarn = autoModeCompatibilityWarning({
+    model: 'claude-code/opencode/iceman-free',
+    anthropicNative: false,
+    viaServe: true,
+    protocol: 'serve',
+  });
+  assert.match(serveWarn, /opencode\/iceman-free/);
+  assert.match(serveWarn, /shift\+tab|acceptEdits/);
+
+  const openaiWarn = autoModeCompatibilityWarning({
+    model: 'claude-code/nvidia/laguna-xs-2.1',
+    anthropicNative: false,
+    viaServe: false,
+    protocol: 'openai-chat',
+  });
+  assert.match(openaiWarn, /nvidia\/laguna-xs-2\.1/);
+
+  const chunks = [];
+  const ui = createPreflight({ enabled: false, stream: { write: (s) => chunks.push(s) } });
+  ui.summary({
+    installation: { installed: true, version: '0.2.2' },
+    catalog: { total: 10, free: 2 },
+    session: { mode: 'new', model: 'claude-code/opencode/iceman-free' },
+    autoModeNote: 'unavailable (non-Claude lane; use shift+tab or acceptEdits)',
+  });
+  assert.match(chunks.join(''), /auto mode: unavailable/i);
 });

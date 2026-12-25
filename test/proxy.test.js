@@ -9650,6 +9650,7 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
   assert.equal(report.ok, true);
   assert.deepEqual(report.checks.map((c) => [c.id, c.status]), [['node', 'PASS'], ['openbridge', 'PASS'], ['opencode', 'PASS'], ['claude', 'PASS'], ['providers', 'WARN'], ['state', 'PASS'], ['proxy', 'PASS']]);
   assert.match(report.checks.find((c) => c.id === 'providers').detail, /model readiness not verified/);
+  assert.match(report.checks.find((c) => c.id === 'providers').detail, /Auto Mode safety checks: Anthropic-native available/);
   assert.equal(report.env.OPENBRIDGE_ZEN_API_KEY, '[redacted]');
   const redacted = await runDoctor({ env: { ...baseEnv, OPENBRIDGE_UPSTREAM_URL: 'https://user:pass@gateway.example/v1?key=query-secret' } });
   assert.equal(redacted.env.OPENBRIDGE_UPSTREAM_URL, 'https://***:***@gateway.example/v1?key=***');
@@ -9675,6 +9676,7 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
   const warnReport = await runDoctor({ env: baseEnv });
   assert.equal(warnReport.ok, true);
   assert.equal(warnReport.checks.find((c) => c.id === 'state').status, 'WARN');
+  assert.match(warnReport.checks.find((c) => c.id === 'providers').detail, /Auto Mode safety checks: unavailable/);
 });
 
 test('opencode.db diagnostics: surfaces ERR_UNKNOWN_BUILTIN_MODULE, parse failures, and live service overlay', async (t) => {

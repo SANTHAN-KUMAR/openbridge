@@ -149,6 +149,33 @@ started by OpenBridge, not by a shell alias that bypasses it.
   called directly.
 - A model disabled in `opencode.json` will not appear.
 
+## "Auto mode can't check actions in this session"
+
+Claude Code prints this banner when Auto Mode is enabled (`auto mode on`) on a
+non-Claude or non-Anthropic lane:
+
+```text
+Auto mode can't check actions in this session. Its safety check runs on the server, and your requests go through 127.0.0.1:<port>, which doesn't pass it through. Actions that need the check now ask for your approval. To work without these prompts, use another permission mode (shift+tab to switch). To use auto mode, use a Claude model and ask whoever runs 127.0.0.1:<port> to pass Claude Code's server-side safety check through: https://code.claude.com/docs/en/llm-gateway-protocol#feature-pass-through
+```
+
+Cause: Claude Code's Auto Mode attaches a `safeguards` body object and an
+`anthropic-beta: dangerous-tool-use-…` / `evaluate-safeguards-…` header to the
+`/v1/messages` turn and expects Anthropic's server-side `safeguard_results`
+verdict in the response. `opencode serve` models (`opencode`, `opencode-go`,
+`console-*`) and third-party OpenAI-compatible lanes cannot run Anthropic's
+server-side classifier, so OpenBridge drops those fields instead of failing
+with a 400 or fabricating `safeguard_results`. When `--verbose` is active (or
+when running non-interactively), OpenBridge logs a once-per-launch warning on the
+first Auto Mode request.
+
+Workarounds:
+
+- Switch out of Auto Mode in Claude Code with `shift+tab`, or launch with
+  `--permission-mode acceptEdits` / `--allowedTools` for trusted commands.
+- Switch to a Claude model on a connected `anthropic` provider with a real
+  Anthropic API key — OpenBridge's native relay passes `anthropic-*` headers,
+  `safeguards`, and `safeguard_results` through unchanged.
+
 ## "Claude Code CLI not found"
 
 Install it, or point OpenBridge at the executable:

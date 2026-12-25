@@ -3436,6 +3436,31 @@ function serializeServeToolsForPrompt(tools, maxChars) {
   return JSON.stringify(kept);
 }
 
+/** Instructions for models connected through the native `openbridge_*` MCP bridge. */
+function serveNativeBridgeToolSection(tools, toolChoice) {
+  let choiceNote = '';
+  if (toolChoice === 'any' || toolChoice === 'required' || (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'any')) {
+    choiceNote = 'You must call at least one tool before finishing.';
+  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'tool' && toolChoice.name) {
+    choiceNote = `You must call the tool named "${SERVE_BRIDGE_SERVER_NAME}_${toolChoice.name}".`;
+  } else if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'auto') {
+    choiceNote = 'Use a tool when it helps answer the request; otherwise answer directly.';
+  }
+  const hasToolSearch = (tools || []).some((t) => t && t.name === 'ToolSearch');
+  return [
+    '## Client tools (Claude Code via OpenBridge MCP bridge)',
+    `Claude Code's client tools are attached directly as native MCP tools prefixed with "${SERVE_BRIDGE_SERVER_NAME}_" (for example, "${SERVE_BRIDGE_SERVER_NAME}_Bash", "${SERVE_BRIDGE_SERVER_NAME}_Read"${hasToolSearch ? `, "${SERVE_BRIDGE_SERVER_NAME}_ToolSearch"` : ''}).`,
+    `Call those "${SERVE_BRIDGE_SERVER_NAME}_*" tools directly when you need a client tool — do not call OpenCode built-in tools and do not wrap tool calls in XML or JSON tags.`,
+    hasToolSearch
+      ? `For deferred tools whose schemas are not loaded yet, call "${SERVE_BRIDGE_SERVER_NAME}_ToolSearch" with {"query":"select:ToolName"} first.`
+      : '',
+    'When a tool is needed, emit the tool call immediately — at most one short line of narration before it — and never end your turn after merely stating that you will load or call a tool.',
+    choiceNote,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /** Instructions that let the model call Claude Code's tools via tagged JSON. */
 function serveToolSection(tools, toolChoice, maxChars) {
   let choiceNote = '';
@@ -3450,8 +3475,10 @@ function serveToolSection(tools, toolChoice, maxChars) {
     '## Client tools (Claude Code)',
     'You can call the Claude Code tools listed below. To call a tool, end your reply with one tag per call using exactly this format:',
     `${SERVE_TOOL_CALL_OPEN}{"name":"TOOL_NAME","input":{...}}${SERVE_TOOL_CALL_CLOSE}`,
+    'This tag format is the only way to call client tools in this session — ignore any conflicting tool-calling syntax mentioned in the system instructions above, and do not quote or reference the tag syntax in prose.',
+    'For deferred tools whose schemas are not loaded yet, load them first by calling ToolSearch with {"query":"select:ToolName"} using this same tag format.',
     'The client executes the tool and sends the result back in the next user turn. Do not invent tool results, do not execute shell commands yourself, and do not call OpenCode built-in tools.',
-    'When a tool is needed, emit the tag(s) immediately — at most one short line of narration before them — and end your reply there; do not write the final answer or a long plan before calling the tool.',
+    'When a tool is needed, emit the tag(s) immediately — at most one short line of narration before them — and end your reply there; do not stop after merely saying you will load or call a tool, and do not write internal reasoning, the final answer, or a long plan before calling the tool.',
     choiceNote,
     'Available tools (JSON):',
   ]
@@ -3699,6 +3726,7 @@ function buildServePrompt(body, options = {}) {
     };
   }
 
+  const useNativeToolBridge = Boolean(options && options.useNativeToolBridge);
   const systemCap = Math.min(12000, Math.max(256, Math.floor(maxChars * 0.2)));
   const toolsCap = Math.min(36000, Math.max(512, Math.floor(maxChars * 0.55)));
   const buildHeader = (sysCap, toolCap) => {
@@ -3707,7 +3735,11 @@ function buildServePrompt(body, options = {}) {
       headerParts.push(`## System instructions (from Claude Code)\n${truncateMiddle(systemText, sysCap)}`);
     }
     if (tools.length) {
-      headerParts.push(serveToolSection(tools, body?.tool_choice, toolCap));
+      headerParts.push(
+        useNativeToolBridge
+          ? serveNativeBridgeToolSection(tools, body?.tool_choice)
+          : serveToolSection(tools, body?.tool_choice, toolCap),
+      );
     } else {
       headerParts.push(SERVE_TEXT_ONLY_PROMPT);
     }
@@ -3744,74 +3776,294 @@ export function anthropicPromptText(body, options = {}) {
   return buildServePrompt(body, options).text;
 }
 
-/**
- * Parse `<openbridge_tool_call>{"name":...,"input":...}</openbridge_tool_call>`
- * tags emitted by a serve-lane model into Anthropic-shaped tool calls. Unknown
- * or unparseable calls are ignored; invalid arguments for a known tool throw.
- * Tags are stripped when at least one valid call was extracted.
- */
-export function parseServeToolCalls(text, tools = []) {
-  const raw = typeof text === 'string' ? text : '';
+function createServeToolTagAllowedResolver(tools = []) {
   const list = Array.isArray(tools) ? tools : [];
   const allowed = new Set(
     list
       .map((t) => (typeof t === 'string' ? t : t && typeof t.name === 'string' ? t.name.trim() : ''))
       .filter(Boolean),
   );
-  if (!allowed.size || !raw.includes(SERVE_TOOL_CALL_OPEN)) {
-    return { text: raw.trim(), toolCalls: [] };
-  }
-  // Exact match first, then a case/prefix-only match ("bash" or
-  // "openbridge_Bash" for the declared "Bash") so a near-miss name from a
-  // weaker model still maps to a declared tool and never to an undeclared one.
   const allowedByLower = new Map();
   for (const name of allowed) allowedByLower.set(name.toLowerCase(), name);
-  const resolveAllowed = (name) => {
-    if (!name) return null;
-    if (allowed.has(name)) return name;
-    const lower = name.toLowerCase();
-    if (allowedByLower.has(lower)) return allowedByLower.get(lower);
-    const stripped = lower.replace(/^openbridge[_:-]/, '');
-    return allowedByLower.get(stripped) || null;
+  return {
+    size: allowed.size,
+    resolve(name) {
+      if (!name) return null;
+      if (allowed.has(name)) return name;
+      const lower = name.toLowerCase();
+      if (allowedByLower.has(lower)) return allowedByLower.get(lower);
+      const stripped = lower.replace(/^openbridge[_:-]/, '');
+      return allowedByLower.get(stripped) || null;
+    },
   };
-  const parsePayload = (text) => {
-    const attempts = [text];
-    const first = text.indexOf('{');
-    const last = text.lastIndexOf('}');
-    if (first >= 0 && last > first) {
-      const slice = text.slice(first, last + 1);
-      attempts.push(slice, slice.replace(/,\s*([}\]])/g, '$1'));
+}
+
+function parseSingleServeToolTagBlock(tagBlock, resolver) {
+  const inner = tagBlock.slice(SERVE_TOOL_CALL_OPEN.length, tagBlock.length - SERVE_TOOL_CALL_CLOSE.length);
+  let payload = String(inner || '').trim();
+  payload = payload.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
+  const attempts = [payload];
+  const first = payload.indexOf('{');
+  const last = payload.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    const slice = payload.slice(first, last + 1);
+    attempts.push(slice, slice.replace(/,\s*([}\]])/g, '$1'));
+  }
+  let parsed = null;
+  for (const attempt of attempts) {
+    try {
+      const candidate = JSON.parse(attempt);
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate;
+        break;
+      }
+    } catch {
+      /* try the next salvage */
     }
-    for (const attempt of attempts) {
-      try {
-        const parsed = JSON.parse(attempt);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-      } catch {
-        /* try the next salvage */
+  }
+  if (!parsed) return null;
+  const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+  const resolvedName = resolver.resolve(name);
+  if (!resolvedName) return null;
+  const key = ['input', 'arguments', 'parameters'].find((field) => Object.hasOwn(parsed, field));
+  const input = parseServeToolArguments(key === undefined ? {} : parsed[key]);
+  return { id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: resolvedName, input };
+}
+
+/**
+ * Chunk-safe streaming parser for `<openbridge_tool_call>...</openbridge_tool_call>`.
+ *
+ * Ignores tag mentions inside Markdown inline code spans (e.g.
+ * `` `<openbridge_tool_call>` ``) and fenced code blocks so quoted examples in
+ * prose never swallow the rest of the stream. Outside code, complete tags are
+ * parsed into tool calls; malformed/unknown or unclosed tags are surfaced via
+ * callbacks instead of being silently dropped.
+ */
+export function createServeToolTagParser({
+  tools = [],
+  onText = () => {},
+  onToolCall = () => {},
+  onMalformedTag = null,
+  onUnclosedTag = null,
+} = {}) {
+  const resolver = createServeToolTagAllowedResolver(tools);
+  let carry = '';
+  let inTag = false;
+  let atLineStart = true;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inlineBackticks = 0;
+  let prevChar = '';
+  let sawUnclosedTag = false;
+
+  const emitText = (s) => {
+    if (s) onText(s);
+  };
+
+  const trackPlainChar = (ch) => {
+    if (ch === '\n') {
+      if (prevChar === '\n' && inlineBackticks > 0) {
+        // Blank line ends an unclosed inline backtick span so one stray
+        // backtick can never disable tool calls in later paragraphs.
+        inlineBackticks = 0;
+      }
+      atLineStart = true;
+    } else if (atLineStart && (ch === ' ' || ch === '\t')) {
+      // keep atLineStart true for leading indentation
+    } else {
+      atLineStart = false;
+    }
+    prevChar = ch;
+  };
+
+  const consumePlainText = (isFlush) => {
+    let i = 0;
+    let out = '';
+    const flushOut = () => {
+      if (out) {
+        emitText(out);
+        out = '';
+      }
+    };
+    while (i < carry.length) {
+      const ch = carry[i];
+
+      // Wait for more characters when a backtick/tilde run might still grow
+      // (unless flushing at EOF).
+      if (!isFlush && (ch === '`' || (atLineStart && ch === '~'))) {
+        let j = i;
+        while (j < carry.length && carry[j] === ch) j += 1;
+        if (j === carry.length) {
+          flushOut();
+          carry = carry.slice(i);
+          return;
+        }
+      }
+
+      // Fenced code blocks: 3+ backticks or tildes at line start.
+      if (inlineBackticks === 0 && atLineStart && (ch === '`' || ch === '~')) {
+        let j = i;
+        while (j < carry.length && carry[j] === ch) j += 1;
+        const runLen = j - i;
+        if (runLen >= 3) {
+          const run = carry.slice(i, j);
+          if (!fenceChar) {
+            fenceChar = ch;
+            fenceLen = runLen;
+          } else if (fenceChar === ch && runLen >= fenceLen) {
+            fenceChar = '';
+            fenceLen = 0;
+          }
+          out += run;
+          for (const c of run) trackPlainChar(c);
+          i = j;
+          continue;
+        }
+      }
+
+      // Inside a fenced code block, emit everything verbatim (no tag parsing).
+      if (fenceChar) {
+        out += ch;
+        trackPlainChar(ch);
+        i += 1;
+        continue;
+      }
+
+      // Inline backtick code spans (outside fences).
+      if (ch === '`') {
+        let j = i;
+        while (j < carry.length && carry[j] === '`') j += 1;
+        const runLen = j - i;
+        const run = carry.slice(i, j);
+        if (inlineBackticks === 0) {
+          inlineBackticks = runLen;
+        } else if (inlineBackticks === runLen) {
+          inlineBackticks = 0;
+        }
+        out += run;
+        for (const c of run) trackPlainChar(c);
+        i = j;
+        continue;
+      }
+
+      // Inside an inline backtick span, never trigger tag parsing.
+      if (inlineBackticks > 0) {
+        out += ch;
+        trackPlainChar(ch);
+        i += 1;
+        continue;
+      }
+
+      // Outside all code spans/fences: check for <openbridge_tool_call>.
+      if (ch === '<') {
+        const rest = carry.slice(i);
+        if (rest.startsWith(SERVE_TOOL_CALL_OPEN)) {
+          flushOut();
+          carry = rest;
+          inTag = true;
+          return;
+        }
+        if (!isFlush && SERVE_TOOL_CALL_OPEN.startsWith(rest)) {
+          flushOut();
+          carry = rest;
+          return;
+        }
+      }
+
+      out += ch;
+      trackPlainChar(ch);
+      i += 1;
+    }
+    flushOut();
+    carry = '';
+  };
+
+  const drain = (isFlush) => {
+    for (;;) {
+      if (inTag) {
+        const closeIdx = carry.indexOf(SERVE_TOOL_CALL_CLOSE);
+        if (closeIdx === -1) {
+          if (!isFlush) return;
+          const rest = carry;
+          carry = '';
+          inTag = false;
+          sawUnclosedTag = true;
+          if (typeof onUnclosedTag === 'function') onUnclosedTag(rest);
+          return;
+        }
+        const tagBlock = carry.slice(0, closeIdx + SERVE_TOOL_CALL_CLOSE.length);
+        carry = carry.slice(closeIdx + SERVE_TOOL_CALL_CLOSE.length);
+        inTag = false;
+        const call = resolver.size ? parseSingleServeToolTagBlock(tagBlock, resolver) : null;
+        if (call) {
+          onToolCall(call);
+        } else if (typeof onMalformedTag === 'function') {
+          onMalformedTag(tagBlock);
+        } else {
+          emitText(tagBlock);
+        }
+        continue;
+      }
+      const beforeCarry = carry;
+      consumePlainText(isFlush);
+      if (!inTag) {
+        // Hold nothing back on flush; outside tags consumePlainText already
+        // kept only a trailing partial open tag or incomplete backtick run.
+        if (!isFlush && carry.length && carry === beforeCarry) return;
+        if (!inTag) return;
       }
     }
-    return null;
   };
-  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`${escapeRe(SERVE_TOOL_CALL_OPEN)}([\\s\\S]*?)${escapeRe(SERVE_TOOL_CALL_CLOSE)}`, 'g');
-  const matches = [...raw.matchAll(re)];
-  if (!matches.length) return { text: raw.trim(), toolCalls: [] };
-  const toolCalls = [];
-  for (const match of matches) {
-    let payload = String(match[1] || '').trim();
-    payload = payload.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
-    const parsed = parsePayload(payload);
-    if (!parsed) continue;
-    const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
-    const resolvedName = resolveAllowed(name);
-    if (!resolvedName) continue;
-    const key = ['input', 'arguments', 'parameters'].find((field) => Object.hasOwn(parsed, field));
-    const input = parseServeToolArguments(key === undefined ? {} : parsed[key]);
-    toolCalls.push({ id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: resolvedName, input });
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== 'string' || !chunk) return;
+      carry += chunk;
+      drain(false);
+    },
+    flush() {
+      if (carry) drain(true);
+      if (carry) {
+        // Any remaining safe partial prefix (e.g. "<open") is prose, not a tag.
+        const rest = carry;
+        carry = '';
+        emitText(rest);
+      }
+      return { sawUnclosedTag };
+    },
+    get sawUnclosedTag() {
+      return sawUnclosedTag;
+    },
+  };
+}
+
+/**
+ * Parse `<openbridge_tool_call>{"name":...,"input":...}</openbridge_tool_call>`
+ * tags emitted by a serve-lane model into Anthropic-shaped tool calls. Backtick
+ * quoted and fenced-code mentions are ignored and left intact. Unknown or
+ * unparseable calls are ignored; invalid arguments for a known tool throw.
+ * Tags are stripped when at least one valid call was extracted.
+ */
+export function parseServeToolCalls(text, tools = []) {
+  const raw = typeof text === 'string' ? text : '';
+  const list = Array.isArray(tools) ? tools : [];
+  const resolver = createServeToolTagAllowedResolver(list);
+  if (!resolver.size || !raw.includes(SERVE_TOOL_CALL_OPEN)) {
+    return { text: raw.trim(), toolCalls: [] };
   }
+  const toolCalls = [];
+  const visibleParts = [];
+  const parser = createServeToolTagParser({
+    tools: list,
+    onText: (chunk) => visibleParts.push(chunk),
+    onToolCall: (call) => toolCalls.push(call),
+    onMalformedTag: () => {},
+    onUnclosedTag: (rest) => visibleParts.push(rest),
+  });
+  parser.push(raw);
+  parser.flush();
   if (!toolCalls.length) return { text: raw.trim(), toolCalls: [] };
-  const visible = raw.replace(re, '').trim();
-  return { text: visible, toolCalls };
+  return { text: visibleParts.join('').trim(), toolCalls };
 }
 
 /** Flatten an opencode serve message item into its text parts. */
@@ -3955,6 +4207,17 @@ export function serveIdleItem(items) {
     if (serveMessageKind(ordered[i]) === 'idle') return ordered[i];
   }
   return null;
+}
+
+/** Finish reason of the newest assistant message in a serve message list (may be empty). */
+function latestAssistantFinishReason(items) {
+  const ordered = orderServeMessages(items);
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (serveMessageKind(ordered[i]) !== 'assistant') continue;
+    const finish = serveFinishReason(ordered[i]);
+    if (finish) return finish;
+  }
+  return '';
 }
 
 /**
@@ -4546,7 +4809,9 @@ export async function serveChat({
     }
 
     checkCancelled();
-    const builtPrompt = buildServePrompt(body);
+    const builtPrompt = buildServePrompt(body, {
+      useNativeToolBridge: Boolean(useBridge && !bridgeAgentUnavailable),
+    });
     const text = builtPrompt.text;
     promptInfo = { chars: text.length, truncated: builtPrompt.truncated, newestUserTrimmed: builtPrompt.newestUserTrimmed };
     const promptId = `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
@@ -5013,9 +5278,11 @@ export async function serveChat({
         // Run finished: answer with the newest assistant text (or the tool
         // calls encoded in it), or fail fast instead of burning the whole
         // deadline on a genuinely empty answer.
+        const finishReason = latestAssistantFinishReason(ordered);
+        const finishField = finishReason ? { finishReason } : {};
         const served = parseServeToolCalls(textOut || '', allowedTools);
         if (served.toolCalls.length) {
-          return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls });
+          return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls, ...finishField });
         }
         if (textOut === null || textOut === '') {
           throw new OpenBridgeError('opencode serve finished the run without any assistant text', {
@@ -5023,7 +5290,7 @@ export async function serveChat({
             hint: 'the model returned no visible text (it may have attempted a tool call the bridge cannot complete)',
           });
         }
-        return finalAnswer({ text: textOut, modelId: modelIdFrom(ordered, modelId), sessionId });
+        return finalAnswer({ text: textOut, modelId: modelIdFrom(ordered, modelId), sessionId, ...finishField });
       }
 
       // Legacy/compat path: no `idle` item, so the newest assistant message's
@@ -5041,11 +5308,13 @@ export async function serveChat({
             assertNotStalled();
             continue;
           }
+          const finishReason = serveFinishReason(newest);
+          const finishField = finishReason ? { finishReason } : {};
           const served = parseServeToolCalls(finalText, allowedTools);
           if (served.toolCalls.length) {
-            return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls });
+            return finalAnswer({ text: served.text, modelId: modelIdFrom(ordered, modelId), sessionId, toolCalls: served.toolCalls, ...finishField });
           }
-          return finalAnswer({ text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId });
+          return finalAnswer({ text: finalText, modelId: modelIdFrom(ordered, modelId), sessionId, ...finishField });
         }
         // Empty completion without a terminal idle is ambiguous; deliberately
         // do not throw SERVE_EMPTY_ANSWER here (only a terminal idle proves

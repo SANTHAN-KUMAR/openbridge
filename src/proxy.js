@@ -21,6 +21,7 @@ import {
   rememberSessionModelAsync,
   resolveModelAliases,
   parseServeToolCalls,
+  createServeToolTagParser,
   sanitizeQuotaDetail,
   serveChat,
   startOpencodeServer,
@@ -1476,8 +1477,9 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       return { hadToolBlocks, nextIndex: blockIndex, usage: currentUsage() };
     },
 
-    finish() {
+    finish(overrideFinishReason = null) {
       finished = true;
+      if (overrideFinishReason) finishReason = overrideFinishReason;
       flushCarry();
       closeText();
       const thinkRest = thinkStripper.flush();
@@ -1738,6 +1740,20 @@ const SAFE_RELAY_HEADER_RE =
 // (`x-api-key`, `authorization`) and hop-by-hop headers never match.
 const NATIVE_FORWARD_HEADER_RE = /^(?:anthropic-[a-z0-9-]+|x-claude-code-[a-z0-9-]+|x-stainless-[a-z0-9-]+)$/i;
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
+const AUTO_MODE_BETA_RE = /(?:^|,)\s*(?:dangerous-tool-use|evaluate-safeguards)-[a-z0-9._-]+/i;
+
+/** Inspect whether a /v1/messages request asks for Claude Code Auto Mode safety checks. */
+export function detectAutoModeRequest(req, body) {
+  const hasBodySafeguards = Boolean(body && typeof body === 'object' && body.safeguards !== undefined && body.safeguards !== null);
+  const rawBeta = req?.headers?.['anthropic-beta'];
+  const betaText = Array.isArray(rawBeta) ? rawBeta.join(',') : typeof rawBeta === 'string' ? rawBeta : '';
+  const hasBetaFlag = AUTO_MODE_BETA_RE.test(betaText);
+  return {
+    requested: hasBodySafeguards || hasBetaFlag,
+    hasBodySafeguards,
+    hasBetaFlag,
+  };
+}
 
 function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
   const out = {};
@@ -2899,7 +2915,13 @@ async function attemptRoute({
     route.provider === 'opencode-go' ||
     /^console-/.test(route.provider || '');
 
+  const warnAutoModeIfRequested = (lane) => {
+    if (detectAutoModeRequest(req, body).requested) {
+      opts.warnAutoModeOnce?.({ providerId: route.provider, modelId: target, lane });
+    }
+  };
   if (usesServe) {
+    warnAutoModeIfRequested('opencode serve');
     const outcome = await handleServeLane({
       res,
       body,
@@ -2955,6 +2977,7 @@ async function attemptRoute({
     return outcome || { ok: false, status: 502, type: 'api_error', message: 'native passthrough failed' };
   }
 
+  warnAutoModeIfRequested('OpenAI translation');
   const openaiBody = anthropicToOpenai(body, {
     model: target,
     haikuModel: target,
@@ -3394,13 +3417,10 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     ? opts.serveProgressUsageMs
     : SERVE_PROGRESS_USAGE_MS;
 
-  // Live progress for streaming requests: `opencode serve` exposes the growing
-  // assistant message on each poll, so serveChat forwards new text, reasoning
-  // and internal tool steps through onProgress and they are emitted as
-  // Anthropic SSE events as they arrive instead of being held behind keepalive
-  // comments until the run reaches `idle`.
-  const SERVE_TOOL_TAG = '<openbridge_tool_call>';
-  const SERVE_TOOL_TAG_CLOSE = '</openbridge_tool_call>';
+  // Serve-lane tool calls are encoded as `<openbridge_tool_call>` tags in the
+  // text. Use the shared markdown-aware streaming parser so backtick-quoted or
+  // fenced examples in prose never swallow the rest of the stream, while real
+  // completed tags emit as tool_use blocks immediately.
   const serveTools = Array.isArray(body?.tools) ? body.tools : [];
   const toolChoiceNone =
     body?.tool_choice === 'none' ||
@@ -3408,7 +3428,8 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   const liveModel = servedModelId(route.provider, route.modelId);
   let liveSink = null;
   let liveCommitted = false;
-  let heldText = '';
+  let unclosedToolTagChars = 0;
+  let currentFinishReason = '';
   let progressTimer = null;
   let progressGraceTimer = null;
   // Counts of tool calls already emitted live, keyed by name+input, so finish
@@ -3479,44 +3500,36 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     liveToolCounts.set(key, (liveToolCounts.get(key) || 0) + 1);
     ensureLiveSink().emitLiveToolCall(call);
   };
-  // Serve-lane tool calls are encoded as `<openbridge_tool_call>` tags in the
-  // text. Hold the tag back while streaming so only visible narration reaches
-  // the client, and emit a completed tag as a tool_use block immediately
-  // instead of waiting for the terminal `idle` item.
+  const liveTagParser = createServeToolTagParser({
+    tools: serveTools,
+    onText: emitLiveText,
+    onToolCall: emitLiveToolCall,
+    onMalformedTag: (tagBlock) => {
+      log(
+        `[openbridge] opencode serve ignored malformed or unknown tool tag ${JSON.stringify({
+          model: route.modelId,
+          tagChars: tagBlock.length,
+        })}`,
+      );
+      emitLiveText(
+        `${tagBlock}\n[OpenBridge: ignored malformed or unknown <openbridge_tool_call> tag.]`,
+      );
+    },
+    onUnclosedTag: (rest) => {
+      unclosedToolTagChars = rest.length;
+      log(
+        `[openbridge] opencode serve terminated unclosed tool tag at stream end ${JSON.stringify({
+          model: route.modelId,
+          partialTagChars: rest.length,
+          finishReason: currentFinishReason || null,
+        })}`,
+      );
+    },
+  });
   const pushLiveText = (chunk) => {
     if (typeof chunk !== 'string' || !chunk) return;
     if (signal?.aborted || res.destroyed || res.writableEnded) return;
-    heldText += chunk;
-    for (;;) {
-      const open = heldText.indexOf(SERVE_TOOL_TAG);
-      if (open === 0) {
-        const close = heldText.indexOf(SERVE_TOOL_TAG_CLOSE);
-        if (close === -1) return; // wait for the closing tag
-        const tagBlock = heldText.slice(0, close + SERVE_TOOL_TAG_CLOSE.length);
-        heldText = heldText.slice(close + SERVE_TOOL_TAG_CLOSE.length);
-        const parsed = parseServeToolCalls(tagBlock, serveTools);
-        for (const call of parsed.toolCalls) emitLiveToolCall(call);
-        continue;
-      }
-      if (open > 0) {
-        emitLiveText(heldText.slice(0, open));
-        heldText = heldText.slice(open);
-        continue;
-      }
-      // Hold only a trailing fragment that could still become the open tag.
-      let keep = 0;
-      const maxKeep = Math.min(SERVE_TOOL_TAG.length - 1, heldText.length);
-      for (let len = maxKeep; len > 0; len -= 1) {
-        if (SERVE_TOOL_TAG.startsWith(heldText.slice(-len))) {
-          keep = len;
-          break;
-        }
-      }
-      const out = heldText.slice(0, heldText.length - keep);
-      heldText = heldText.slice(heldText.length - keep);
-      if (out) emitLiveText(out);
-      return;
-    }
+    liveTagParser.push(chunk);
   };
   const handleServeProgress = (event) => {
     if (!event || typeof event !== 'object') return;
@@ -3535,14 +3548,14 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       emitLiveThinking(`[OpenCode step: ${name}${state}]\n`);
     }
   };
-  const flushHeldText = () => {
-    if (!heldText) return;
-    let rest = heldText;
-    heldText = '';
-    // Never leak an unterminated tool tag as visible text.
-    const open = rest.indexOf(SERVE_TOOL_TAG);
-    if (open >= 0) rest = rest.slice(0, open);
-    if (rest) emitLiveText(rest);
+  const flushHeldText = (finishReason = '') => {
+    currentFinishReason = finishReason;
+    const result = liveTagParser.flush();
+    if (result?.sawUnclosedTag && finishReason !== 'length') {
+      emitLiveText(
+        `\n\n[OpenBridge: truncated <openbridge_tool_call> tag (${unclosedToolTagChars} chars) was not executed.]`,
+      );
+    }
   };
   const startSilenceProgress = () => {
     if (!wantsStream || progressGraceMs <= 0) return;
@@ -3608,6 +3621,14 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     if (signal?.aborted) return { ok: false, downstreamAborted: true };
     const visibleText = stripThinkTags(answer && answer.text ? answer.text : '');
     const toolCalls = Array.isArray(answer?.toolCalls) ? answer.toolCalls : [];
+    const rawFinish = typeof answer?.finishReason === 'string' ? answer.finishReason.trim().toLowerCase() : '';
+    const mappedFinish = toolCalls.length
+      ? 'tool_calls'
+      : rawFinish === 'length'
+        ? 'length'
+        : rawFinish === 'content_filter' || rawFinish === 'content-filter' || rawFinish === 'refusal'
+          ? 'content_filter'
+          : 'stop';
     const answerModelId = typeof answer?.modelId === 'string' && answer.modelId.trim() ? answer.modelId.trim() : '';
     const actualModel = servedModelId(route.provider, answerModelId || route.modelId);
     const message = { role: 'assistant', content: visibleText };
@@ -3629,7 +3650,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         {
           index: 0,
           message,
-          finish_reason: toolCalls.length ? 'tool_calls' : 'stop',
+          finish_reason: mappedFinish,
         },
       ],
       usage: {},
@@ -3640,7 +3661,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       if (liveCommitted) {
         // Narration was streamed live; finish with any tool calls that were not
         // already emitted when their <openbridge_tool_call> tag completed.
-        flushHeldText();
+        flushHeldText(mappedFinish);
         const pendingCalls = toolCalls.filter((call) => !consumeLiveTool(call));
         if (pendingCalls.length) {
           liveSink.handleDelta({
@@ -3664,7 +3685,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
             ],
           });
         }
-        sseMeta = liveSink.finish();
+        sseMeta = liveSink.finish(mappedFinish);
       } else {
         // Nothing was streamed (or chatImpl produced no progress events):
         // emit the whole answer as one SSE document.
@@ -4717,6 +4738,17 @@ export function startProxy(opts) {
         `or switch connections with \`openbridge --provider <name> claude\` (see \`openbridge --list\`).`,
     );
   };
+  let warnedAutoMode = false;
+  const warnAutoModeOnce = ({ providerId, modelId, lane }) => {
+    if (warnedAutoMode) return;
+    warnedAutoMode = true;
+    const target = servedModelId(providerId, modelId);
+    const msg =
+      `[openbridge] Auto Mode server-side safety check cannot run on ${target} (${lane} drops \`safeguards\` and \`anthropic-beta\`). ` +
+      'Use `shift+tab` (accept edits) / `--permission-mode acceptEdits`, or switch to a Claude model on a native Anthropic provider.';
+    log(msg);
+    if (!quietState.on) writeWarn(msg);
+  };
 
   // Routes whose credentials were rejected recently (keyed by provider+model
   // with a TTL) so a transient or model-specific 401/403 does not permanently
@@ -4918,6 +4950,7 @@ export function startProxy(opts) {
     haikuRoute,
     fetchImpl,
     warnAuthOnce,
+    warnAutoModeOnce,
     catalog,
     customAliases,
     forceTranslation,
