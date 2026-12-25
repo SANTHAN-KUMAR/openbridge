@@ -168,13 +168,36 @@ with a 400 or fabricating `safeguard_results`. When `--verbose` is active (or
 when running non-interactively), OpenBridge logs a once-per-launch warning on the
 first Auto Mode request.
 
-Workarounds:
+OpenBridge's safe launch profile: on non-Claude/native-unavailable lanes,
+OpenBridge adds `permissions.defaultMode: "acceptEdits"` and
+`permissions.disableAutoMode: "disable"` to its isolated per-launch
+`--settings` file, and wires the bundled `PreToolUse` policy hook. Routine
+in-workspace edits and development Bash commands (including chained
+`cd ... && ...` and read-only `curl`) are auto-approved; risky or uncertain
+commands still ask. It does not touch your user settings or hooks and never
+silently enables `bypassPermissions`.
 
-- Switch out of Auto Mode in Claude Code with `shift+tab`, or launch with
-  `--permission-mode acceptEdits` / `--allowedTools` for trusted commands.
+Explicit opt-in options:
+
+- `--allow-tool '<rule>'` (repeatable) or `OPENBRIDGE_ALLOWED_TOOLS` (comma/newline/JSON)
+  adds Claude Code permission allow rules (for example `Bash(npm test:*)`).
+- `--permission-mode <auto-safe|acceptEdits|default|manual|plan|auto|dontAsk|bypassPermissions>`
+  (before `claude`) or `OPENBRIDGE_PERMISSION_MODE` overrides the safe default.
+  `default` maps to Claude's `manual` mode; `default`/`manual` disables the
+  auto-safe hook and keeps standard per-action approvals; `bypassPermissions`
+  and Claude's own `--dangerously-skip-permissions` are explicit opt-ins only
+  and print a warning. Inline code execution (`node -e`, `python -c`),
+  workspace-root or broad deletes, and `git push`/destructive history commands
+  still prompt.
+- Claude's own flags after `claude` (for example
+  `openbridge claude --permission-mode plan`) are still forwarded untouched and
+  take precedence over `--settings`.
 - Switch to a Claude model on a connected `anthropic` provider with a real
   Anthropic API key — OpenBridge's native relay passes `anthropic-*` headers,
   `safeguards`, and `safeguard_results` through unchanged.
+
+If a mid-session `/model` switch lands on a non-Claude/non-native model, Auto
+Mode remains unavailable there; the session keeps the launch permission mode.
 
 ## "Claude Code CLI not found"
 

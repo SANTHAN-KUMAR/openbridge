@@ -164,7 +164,11 @@ test('serveChat denies interactive question in headless sessions and auto-cancel
     interactiveToolGraceMs: 100,
   });
   assert.equal(answer.text, 'continued');
-  assert.deepEqual(sessionBodyActual.permissions, [{ action: 'question', resource: '*', effect: 'deny' }]);
+  for (const action of ['shell', 'read', 'edit', 'webfetch', 'websearch']) {
+    assert.ok(sessionBodyActual.permissions.some((entry) => entry.action === action && entry.effect === 'ask'), `${action} asks instead of being omitted`);
+  }
+  assert.ok(sessionBodyActual.permissions.some((entry) => entry.action === 'question' && entry.effect === 'deny'));
+  assert.ok(sessionBodyActual.permissions.some((entry) => entry.action === 'openbridge_*' && entry.effect === 'allow'));
   assert.equal(formDeleted, true);
   assert.match(canceledMessage, /interactive questions are unavailable/i);
   assert.equal(sessionDeleted, true);

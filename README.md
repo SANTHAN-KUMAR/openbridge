@@ -447,6 +447,8 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` | Use the launch model's own live context window for unpinned launches instead of the provider usable-floor heuristic; per-model switching warnings still apply. When the safe default is narrower than the model's own window, startup prints a tip with `openbridge -m <provider>/<model> claude` and this opt-in |
 | `OPENBRIDGE_DISABLE_STATUSLINE=1` | Do not install OpenBridge's live context `statusLine` in the per-launch isolated Claude settings |
 | `OPENBRIDGE_STATUSLINE_OVERRIDE=1` | Opt in to replacing an existing custom `statusLine` from user settings or project `.claude/settings.json` / `.claude/settings.local.json` with OpenBridge's live context statusLine (default: preserve the existing statusLine and print a notice naming its scope) |
+| `OPENBRIDGE_PERMISSION_MODE` | Launch permission mode for non-Claude/native-unavailable lanes (default: `auto-safe` — `acceptEdits` plus the bundled PreToolUse policy hook); explicit opt-in accepts `auto-safe`, `acceptEdits`, `default`/`manual`, `plan`, `auto`, or `bypassPermissions` (`default` maps to Claude's `manual`; `bypassPermissions` skips all Claude Code permission checks and is never enabled silently) |
+| `OPENBRIDGE_ALLOWED_TOOLS` | Extra Claude Code permission allow rules for non-Claude lanes (comma/newline-separated or JSON array; merged with repeatable `--allow-tool` flags) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENBRIDGE_USER_AGENT` | Override the `User-Agent` header sent to upstream endpoints (default `openbridge/<version>`) |
 | `OPENBRIDGE_UPSTREAM_URL` | Override the upstream base URL fallback for providers without a higher-precedence override (does not apply to `opencode-go`, where `OPENCODE_GO_BASE_URL` wins) |
@@ -489,8 +491,28 @@ provided.
   `safeguard_results`; Claude Code reports "Auto mode can't check actions in
   this session" and asks for approval on each action that needs the check. Use
   another permission mode (`shift+tab`, `--permission-mode acceptEdits`, or
-  `--allowedTools`) for unattended runs on those models. On the OpenAI
-  translation lanes a `safeguards` body field and the
+  `--allowedTools`) for unattended runs on those models. To prevent those
+  approval prompts, OpenBridge seeds its isolated per-launch `--settings` file
+  with `permissions.defaultMode: "acceptEdits"` and `disableAutoMode: "disable"`
+  on non-Claude/native-unavailable lanes, and wires its bundled `PreToolUse`
+  policy hook to auto-approve routine in-workspace edits and development Bash
+  commands (`npm`, `node`, `git`, read-only `curl`, chained `cd ... && ...`
+  commands) while risky or uncertain commands still ask. Native Claude launches
+  keep their normal permission behavior and the user's own
+  `~/.claude/settings.json` (including hooks and allow/deny rules) is never
+  modified. Explicit opt-in is available with `--permission-mode <mode>`
+  (or `OPENBRIDGE_PERMISSION_MODE`) and `--allow-tool <rule>` (or
+  `OPENBRIDGE_ALLOWED_TOOLS`); `bypassPermissions` / Claude's
+  `--dangerously-skip-permissions` are honored only when you ask for them and
+  never enabled silently. The auto-safe hook also prompts for inline code
+  execution (`node -e`, `python -c`), broad/workspace-root deletes, and
+  `git push` or other history/worktree-destructive git commands. Explicit
+  `--permission-mode default` / `manual` disables the auto-safe hook for
+  standard prompting. Mid-session `/model`
+  switches to a non-Claude lane
+  still cannot use Auto Mode; the launch permission mode stays in effect and
+  the proxy logs a once-per-launch warning if an Auto Mode request reaches it.
+  On the OpenAI translation lanes a `safeguards` body field and the
   `dangerous-tool-use-…` beta header are ignored cleanly (never a 400),
   OpenBridge logs a once-per-launch warning on the first Auto Mode request, and
   the native relay streams the upstream response's `safeguard_results` and

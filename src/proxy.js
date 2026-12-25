@@ -1447,6 +1447,25 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       ensureStarted(model);
     },
 
+    /** Make a mid-stream failure reason visible before the terminal error frame. */
+    emitErrorNotice(text) {
+      if (!text || !started || finished) return;
+      closeText();
+      closeThinking();
+      const index = blockIndex++;
+      writeEvent('content_block_start', {
+        type: 'content_block_start',
+        index,
+        content_block: { type: 'text', text: '' },
+      });
+      writeEvent('content_block_delta', {
+        type: 'content_block_delta',
+        index,
+        delta: { type: 'text_delta', text: String(text) },
+      });
+      writeEvent('content_block_stop', { type: 'content_block_stop', index });
+    },
+
     /** Protocol heartbeat while a committed stream is genuinely idle. */
     ping() {
       if (!started || finished) return;
@@ -2175,7 +2194,7 @@ function withFreeTierHint(message, rawText) {
   if (/freetiererror|free tier|free\s*usage|freeusage|quotaexceeded|quota exceeded|only be used from within opencode/i.test(rawText || message || '')) {
     return (
       message +
-      ' (OpenCode free tier temporarily rate-limited; try another live free model or a connected provider via /model)'
+      ' (OpenCode free tier temporarily rate-limited; try another connected provider with /model or wait for the reset)'
     );
   }
   return message;
@@ -3724,12 +3743,15 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       const errorType = outcome.status === 504 ? 'invalid_request_error' : outcome.type || 'api_error';
       if (liveCommitted) {
         // A message_start was already streamed: report the failure in place
-        // instead of opening a second message.
+        // instead of opening a second message. Claude Code collapses SSE
+        // error frames into a generic "Server error mid-response", so emit
+        // the real reason as final visible text too before the error frame.
+        liveSink.emitErrorNotice(outcome.message);
         liveSink.closeOnError();
         writeEvent('error', { type: 'error', error: { type: errorType, message: outcome.message } });
         writeEvent('message_stop', { type: 'message_stop' });
       } else {
-        writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId), errorType);
+        writeSseError(writeEvent, outcome.message, servedModelId(route.provider, route.modelId), errorType, true);
       }
       if (typeof writeEvent?.drain === 'function') await writeEvent.drain();
       await endResponse(res);
@@ -3750,7 +3772,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         ok: false,
         status: 429,
         type: 'rate_limit_error',
-        message: `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another live free model or a connected provider with /model.`,
+        message: `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another connected provider with /model or wait for the reset.`,
         headers,
         authFailure: false,
         serveFailed: true,
@@ -3848,7 +3870,7 @@ function sseSawTerminal(raw) {
 }
 
 /** A structurally valid Anthropic SSE error document (message_start -> error -> stop). */
-function writeSseError(writeEvent, message, model = 'unknown', errorType = 'api_error') {
+function writeSseError(writeEvent, message, model = 'unknown', errorType = 'api_error', includeNotice = false) {
   writeEvent('message_start', {
     type: 'message_start',
     message: {
@@ -3862,6 +3884,21 @@ function writeSseError(writeEvent, message, model = 'unknown', errorType = 'api_
       usage: { input_tokens: 0, output_tokens: 0 },
     },
   });
+  if (includeNotice) {
+    // Claude Code collapses SSE error frames into a generic mid-response
+    // banner. Emit the real reason as a text block so it stays visible.
+    writeEvent('content_block_start', {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: '' },
+    });
+    writeEvent('content_block_delta', {
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text: String(message) },
+    });
+    writeEvent('content_block_stop', { type: 'content_block_stop', index: 0 });
+  }
   writeEvent('error', { type: 'error', error: { type: errorType, message } });
   writeEvent('message_stop', { type: 'message_stop' });
 }
@@ -4745,7 +4782,8 @@ export function startProxy(opts) {
     const target = servedModelId(providerId, modelId);
     const msg =
       `[openbridge] Auto Mode server-side safety check cannot run on ${target} (${lane} drops \`safeguards\` and \`anthropic-beta\`). ` +
-      'Use `shift+tab` (accept edits) / `--permission-mode acceptEdits`, or switch to a Claude model on a native Anthropic provider.';
+      'Use `shift+tab` (accept edits) / `--permission-mode acceptEdits`, or switch to a Claude model on a native Anthropic provider. ' +
+      'Non-Claude launches default to acceptEdits; mid-session /model switches to non-native routes cannot use Auto Mode.';
     log(msg);
     if (!quietState.on) writeWarn(msg);
   };

@@ -23,6 +23,31 @@ export const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024;
 export const MAX_PENDING_CALLS = 64;
 const SUPPORTED_PROTOCOL_VERSION = '2025-11-25';
 
+// Built-in OpenCode action names verified with `opencode debug agents` (v2.6.7).
+// Keep every non-interactive built-in at `ask` rather than `deny`: denying or
+// omitting built-in tools causes OpenCode's free Zen tier to return a misleading
+// FreeUsageLimitError. The serve loop auto-rejects these permission requests so
+// they cannot execute inside OpenCode and still respects openbridge_* as the only
+// allowed MCP action for the native bridge agent. Keep `question` denied so the
+// headless question loop terminates cleanly.
+export const OPENCODE_BUILTIN_TOOL_PERMISSIONS = [
+  { action: 'execute', resource: '*', effect: 'deny' },
+  { action: 'browser', resource: '*', effect: 'ask' },
+  { action: 'changed-files', resource: '*', effect: 'ask' },
+  { action: 'edit', resource: '*', effect: 'ask' },
+  { action: 'external_directory', resource: '*', effect: 'ask' },
+  { action: 'glob', resource: '*', effect: 'ask' },
+  { action: 'grep', resource: '*', effect: 'ask' },
+  { action: 'read', resource: '*', effect: 'ask' },
+  { action: 'shell', resource: '*', effect: 'ask' },
+  { action: 'skill', resource: '*', effect: 'ask' },
+  { action: 'subagent', resource: '*', effect: 'ask' },
+  { action: 'webfetch', resource: '*', effect: 'ask' },
+  { action: 'websearch', resource: '*', effect: 'ask' },
+  { action: 'question', resource: '*', effect: 'deny' },
+  { action: `${SERVE_BRIDGE_SERVER_NAME}_*`, resource: '*', effect: 'allow' },
+];
+
 /** Convert Anthropic client tools into MCP tool definitions. */
 export function serveBridgeTools(tools) {
   const list = Array.isArray(tools) ? tools : [];
@@ -75,10 +100,7 @@ export function serveBridgeOpencodeConfig(bridgeUrl) {
         // never runs inside OpenCode) while keeping the built-in tool list in
         // the model request — OpenCode's free Zen tier refuses requests whose
         // tools omit the built-ins with a misleading FreeUsageLimitError.
-        permissions: [
-          { action: 'execute', resource: '*', effect: 'deny' },
-          { action: `${SERVE_BRIDGE_SERVER_NAME}_*`, resource: '*', effect: 'allow' },
-        ],
+        permissions: OPENCODE_BUILTIN_TOOL_PERMISSIONS,
       },
     },
   };

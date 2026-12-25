@@ -21,7 +21,7 @@ import {
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
-import { SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, parseServeToolArguments } from './serve-tool-bridge.js';
+import { OPENCODE_BUILTIN_TOOL_PERMISSIONS, SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, parseServeToolArguments } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
 import { extractContextTokens, extractOutputTokens, hasOverrideConflict } from './context.js';
 export { createModelContextResolver, resolveModelContextInfoFromModels } from './context-resolver.js';
@@ -4315,9 +4315,7 @@ export const DEFAULT_SERVE_STALL_TIMEOUT_MS = 180000;
 const MIN_SERVE_TIMEOUT_MS = 100;
 const MAX_SERVE_TIMEOUT_MS = 3600000;
 const MAX_CONSECUTIVE_SERVE_POLL_FAILURES = 3;
-const HEADLESS_SESSION_PERMISSIONS = [
-  { action: 'question', resource: '*', effect: 'deny' },
-];
+const HEADLESS_SESSION_PERMISSIONS = OPENCODE_BUILTIN_TOOL_PERMISSIONS;
 const DEFAULT_INTERACTIVE_TOOL_GRACE_MS = 5000;
 const MAX_QUESTION_FORM_CANCELS = 6;
 const ACTIVE_INTERACTIVE_TOOL_STATES = new Set(['pending', 'streaming', 'running']);
@@ -4614,11 +4612,22 @@ export async function serveChat({
     return { id, label: detailedLabel, action: action || null, resource: resource || null };
   };
 
-  /** Reject a pending permission so the run reaches a terminal `idle` item. */
+  /**
+   * Reject a pending permission so the tool never executes inside OpenCode.
+   * v2.6.7 accepts `decision: once|always|reject` plus optional `message`;
+   * a bare reject becomes Permission.DeclinedError, which ends the step as
+   * `Step interrupted (aborted)`. A reject with feedback becomes
+   * Permission.CorrectedError and lets the model continue safely.
+   */
   const replyPermission = async (sessionId, pending) => {
+    const feedback =
+      `Built-in OpenCode tool "${pending.label}" is disabled in this headless OpenBridge session. ` +
+      'Do not call OpenCode built-in tools. Use the provided Claude Code client tools ' +
+      '(native openbridge_* MCP tools or <openbridge_tool_call> tags) or answer in text.';
     try {
       const replied = await call('POST', `/api/session/${sessionId}/permission/${pending.id}/reply`, {
         decision: 'reject',
+        message: feedback,
       });
       if (!replied.ok) {
         log(
@@ -5053,8 +5062,26 @@ export async function serveChat({
     // <openbridge_tool_call> blocks is worth a log line: it explains a long
     // quiet turn that never reached Claude Code's tool loop.
     const SERVE_LONG_TEXT_ONLY_MS = 30000;
+    let internalToolSteps = 0;
+    const observedInternalToolParts = new Set();
+    const noteInternalToolSteps = (ordered) => {
+      for (const item of ordered) {
+        serveMessageParts(item).forEach((part, index) => {
+          const info = serveToolPartInfo(part, index);
+          if (!info || info.name.startsWith(`${SERVE_BRIDGE_SERVER_NAME}_`)) return;
+          observedInternalToolParts.add(`${info.id}:${info.state}`);
+        });
+      }
+      internalToolSteps = observedInternalToolParts.size;
+    };
     const finalAnswer = (payload) => {
       const elapsed = Date.now() - pollStartedAt;
+      const finish = String(payload?.finishReason || '').toLowerCase();
+      if (!payload?.toolCalls?.length && internalToolSteps > 0 && ['stop', 'end_turn', 'end-turn'].includes(finish)) {
+        log(
+          `[openbridge] opencode serve ${modelId} finished with zero client tool calls after ${internalToolSteps} internal OpenCode tool step(s) (finishReason=${finish})`,
+        );
+      }
       if (!payload?.toolCalls?.length && elapsed >= SERVE_LONG_TEXT_ONLY_MS) {
         log(
           `[openbridge] opencode serve ${modelId} finished after ${Math.round(elapsed / 1000)}s with a text-only reply and no <openbridge_tool_call> tool calls`,
@@ -5165,6 +5192,7 @@ export async function serveChat({
       // default), so chronological order is rebuilt from timestamps and every
       // decision below reads the normalized list.
       const ordered = orderServeMessages(items);
+      noteInternalToolSteps(ordered);
       emitProgress(ordered);
       updateProgress(ordered);
       const textOut = latestAssistantText(ordered);
@@ -5223,7 +5251,7 @@ export async function serveChat({
         // (or another MCP server's tool) only reaches a permission prompt;
         // rejecting it is not fatal — the model gets a denied result and can
         // continue with the OpenBridge bridge tools that Claude Code runs.
-        if (useBridge && !bridgeAgentUnavailable && bridgePermissionRejects < MAX_BRIDGE_PERMISSION_REJECTS) {
+        if (bridgePermissionRejects < MAX_BRIDGE_PERMISSION_REJECTS) {
           bridgePermissionRejects += 1;
           log(
             `[openbridge] rejected internal OpenCode tool request (${pending.label}); only Claude Code client tools run in this session`,
@@ -5232,7 +5260,7 @@ export async function serveChat({
           continue;
         }
         throw new OpenBridgeError(
-          `opencode serve requested tool permission (${pending.label}) and the bridge auto-rejected it`,
+          `opencode serve requested tool permission (${pending.label}) and the bridge auto-rejected it ${MAX_BRIDGE_PERMISSION_REJECTS} times`,
           {
             code: 'SERVE_PERMISSION_REJECTED',
             hint: `a tool permission request was auto-rejected (${pending.label}); action=${pending.action || 'unknown'}; resource=${pending.resource || '*'}; the free-lane bridge only runs text-only sessions`,
@@ -5263,7 +5291,7 @@ export async function serveChat({
             const scope = isFreeOpencodeModel(modelId) ? 'OpenCode free tier' : 'OpenCode';
             const detail = sanitizeQuotaDetail(message);
             const detailText = detail ? ` ${detail}` : '';
-            errorMessage = `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another live free model or a connected provider with /model.`;
+            errorMessage = `OpenBridge: ${scope} temporarily rate-limited${reset ? `, ${reset}` : ''}.${detailText} Try another connected provider with /model or wait for the reset.`;
           }
           throw new OpenBridgeError(errorMessage, {
             code: outcome === 'interrupted' ? 'SERVE_RUN_INTERRUPTED' : 'SERVE_RUN_FAILED',

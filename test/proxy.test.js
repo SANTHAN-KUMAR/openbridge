@@ -2076,7 +2076,7 @@ test('cli args: --provider/-p before claude is openbridge\'s; -p after claude is
 
   const defaults = parseCli([]);
   assert.deepEqual(Object.keys(defaults.flags).sort(), [
-    'favorites', 'haikuModel', 'help', 'list', 'model', 'provider', 'refresh', 'verbose', 'version',
+    'allowedTools', 'favorites', 'haikuModel', 'help', 'list', 'model', 'permissionMode', 'provider', 'refresh', 'verbose', 'version',
   ]);
   assert.equal(defaults.flags.refresh, false);
 
@@ -6275,7 +6275,7 @@ test('genuine serve 429: returns rate_limit_error with integer retry-after, rese
   assert.match(msg, /OpenCode free tier temporarily rate-limited/);
   assert.match(msg, /resets at \d{4}-\d{2}-\d{2}T/);
   assert.match(msg, /Free usage limit reached/);
-  assert.match(msg, /Try another live free model or a connected provider with \/model/);
+  assert.match(msg, /Try another connected provider with \/model or wait for the reset/);
   assert.doesNotMatch(msg, /OpenCode Go|subscribe|opencode\.ai\/go/i);
   assert.equal(ensureCalls, 1);
   assert.ok(!urls.some((u) => u.startsWith('other.test')), 'quota refusal must not enter auth failover');
@@ -6523,7 +6523,7 @@ test('quota refusals on direct providers become 429 rate_limit_error with honest
     assert.equal(res.status, c.expectStatus, `${c.type}: ${res.raw}`);
     assert.equal(res.json().error.type, c.expectType);
     assert.match(res.json().error.message, /temporarily rate-limited/);
-    assert.match(res.json().error.message, /try another live free model or a connected provider via \/model/i);
+    assert.match(res.json().error.message, /try another connected provider with \/model or wait for the reset/i);
     assert.doesNotMatch(res.json().error.message, /OpenCode Go|opencode\.ai\/go/i);
     assert.equal(res.headers['x-should-retry'], 'false', `${c.type} is marked non-retryable`);
   }
@@ -6690,16 +6690,19 @@ test('serveChat: never spends a GET /api/session/{id} poll on a non-existent sta
   );
 });
 
-test('serveChat: a pending tool permission is auto-rejected and reported with action/resource', async () => {
+test('serveChat: a pending tool permission is auto-rejected nonfatally and the run continues', async () => {
   let replied = null;
+  let permissionSeen = false;
   const list = [
     { type: 'user', time: { created: 10 }, content: [{ type: 'text', text: 'hi' }] },
-    { type: 'assistant', time: { created: 20 }, content: [{ type: 'tool', name: 'bash' }] },
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'text', text: 'continued after reject' }] },
+    { type: 'idle', outcome: 'succeeded' },
   ];
   const mock = serveMock({
     lists: [list],
     extra: ({ u, method, init }) => {
-      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET' && !permissionSeen) {
+        permissionSeen = true;
         return jsonReply({ data: [{ id: 'per_1', action: 'shell', resources: ['echo hello'] }] });
       }
       if (/\/permission\/per_1\/reply$/.test(u.pathname) && method === 'POST') {
@@ -6709,27 +6712,60 @@ test('serveChat: a pending tool permission is auto-rejected and reported with ac
       return null;
     },
   });
-  await assert.rejects(
-    serveChat({
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'm',
+    body: SESSION_BODY,
+    fetchImpl: mock.fetchImpl,
+    pollMs: 1,
+    timeoutMs: 2000,
+  });
+  assert.equal(answer.text, 'continued after reject');
+  assert.equal(replied.decision, 'reject', 'the pending permission was auto-rejected');
+  assert.match(replied.message, /disabled in this headless OpenBridge session/);
+  assert.match(replied.message, /openbridge_|<openbridge_tool_call>/);
+  assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup still runs after a rejected internal tool');
+});
+
+test('serveChat: every ask permission action auto-rejects immediately without hanging', async () => {
+  const askActions = [
+    'browser', 'changed-files', 'edit', 'external_directory', 'glob', 'grep',
+    'read', 'shell', 'skill', 'subagent', 'webfetch', 'websearch',
+  ];
+  for (const action of askActions) {
+    let replied = null;
+    let permissionSeen = false;
+    const mock = serveMock({
+      lists: [[
+        { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'text', text: 'ok' }] },
+        { type: 'idle', outcome: 'succeeded' },
+      ]],
+      extra: ({ u, method, init }) => {
+        if (u.pathname === '/api/session/ses_x/permission' && method === 'GET' && !permissionSeen) {
+          permissionSeen = true;
+          return jsonReply({ data: [{ id: `per_${action}`, action }] });
+        }
+        if (u.pathname.endsWith('/reply') && method === 'POST') {
+          replied = JSON.parse(init.body);
+          return jsonReply({ data: {} });
+        }
+        return null;
+      },
+    });
+    const started = Date.now();
+    const answer = await serveChat({
       server: { url: 'http://serve.test', password: 'pw' },
       modelId: 'm',
       body: SESSION_BODY,
       fetchImpl: mock.fetchImpl,
       pollMs: 1,
       timeoutMs: 1000,
-    }),
-    (err) => {
-      assert.equal(err.code, 'SERVE_PERMISSION_REJECTED');
-      assert.match(err.message, /shell/);
-      assert.match(err.message, /echo hello/);
-      assert.match(String(err.hint), /permission request was auto-rejected \(shell \(echo hello\)\)/);
-      assert.equal(err.permissionAction, 'shell');
-      assert.equal(err.permissionResource, 'echo hello');
-      return true;
-    },
-  );
-  assert.deepEqual(replied, { decision: 'reject' }, 'the pending permission was auto-rejected');
-  assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup happens after the explicit permission error');
+    });
+    assert.equal(answer.text, 'ok', action);
+    assert.equal(replied.decision, 'reject', action);
+    assert.ok(typeof replied.message === 'string' && replied.message.length > 0, `${action} includes rejection feedback`);
+    assert.ok(Date.now() - started < 500, `${action} auto-rejected immediately`);
+  }
 });
 
 test('opencode route never probes any legacy HTTP lane base when serve fails', async (t) => {
@@ -7163,17 +7199,88 @@ for (const code of ['SERVE_TIMEOUT', 'SERVE_STALLED']) {
         ? /OpenCode model run timed out after 0\.5s/
         : /OpenCode model run stopped progressing after 3s/);
       assert.doesNotMatch(error.message, /local opencode serve failed/);
+      const visibleError = events
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+        .map((e) => e.data.delta.text)
+        .join('');
+      assert.match(visibleError, code === 'SERVE_TIMEOUT' ? /timed out/ : /stopped progressing/);
       if (stage === 'thinking' || stage === 'text') {
         const start = events.find((e) => e.event === 'content_block_start');
         assert.equal(start.data.content_block.type, stage);
-        assert.equal(names.at(-3), 'content_block_stop');
-        assert.equal(events.at(-3).data.index, start.data.index);
+        assert.ok(names.includes('content_block_stop'));
       } else {
-        assert.ok(!names.includes('content_block_stop'));
+        assert.ok(names.includes('content_block_stop'), 'the visible error notice is closed');
       }
     });
   }
 }
+
+test('serve lane streaming: mid-stream quota and failed-drain errors keep the real reason visible', async (t) => {
+  const scenarios = [
+    {
+      name: 'mid-stream 429',
+      error: new OpenBridgeError('Free usage limit reached.', {
+        code: 'SERVE_RUN_FAILED',
+        outcome: 'failed',
+        errorType: 'FreeUsageLimitError',
+        errorStatus: 429,
+        retryAfterMs: 45000,
+        hint: 'Free usage limit reached.',
+      }),
+      pattern: /temporarily rate-limited.*reset/i,
+    },
+    {
+      name: 'Failed to drain Session',
+      error: new OpenBridgeError('Failed to drain Session: upstream provider failed', {
+        code: 'SERVE_RUN_FAILED',
+        outcome: 'failed',
+        errorType: 'ProviderError',
+      }),
+      pattern: /Failed to drain Session/,
+    },
+  ];
+  for (const scenario of scenarios) {
+    let attempts = 0;
+    const proxy = await startProxy({
+      providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+      defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+      models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+      ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+      chatImpl: async ({ onProgress }) => {
+        attempts += 1;
+        onProgress({ type: 'thinking', delta: 'partial reasoning' });
+        throw scenario.error;
+      },
+      serveKeepaliveGraceMs: 5,
+      serveKeepaliveMs: 10,
+    });
+    t.after(() => proxy.close());
+    const res = await request(proxy.port, {
+      body: {
+        model: 'claude-code/opencode/iceman-free',
+        stream: true,
+        max_tokens: 16,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+    });
+    assert.equal(res.status, 200, `${scenario.name}: ${res.raw}`);
+    assert.equal(attempts, 1, `${scenario.name} is never auto-retried`);
+    const events = parseSseEvents(res.raw);
+    const errorEvent = events.find((e) => e.event === 'error');
+    assert.ok(errorEvent, `${scenario.name}: error frame emitted`);
+    assert.match(errorEvent.data.error.message, scenario.pattern);
+    const visible = events
+      .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+      .map((e) => e.data.delta.text)
+      .join('');
+    assert.match(visible, scenario.pattern, `${scenario.name}: real reason is visible before the generic banner`);
+    assert.equal(events.at(-1).event, 'message_stop');
+    if (scenario.name === 'mid-stream 429') {
+      assert.equal(errorEvent.data.error.type, 'rate_limit_error');
+      assert.match(errorEvent.data.error.message, /resets at/);
+    }
+  }
+});
 
 test('serve lane non-stream: pre-header SERVE_STALLED returns 504 non-retryable with clear wording', async (t) => {
   let chatCalls = 0;
@@ -8355,7 +8462,11 @@ test('serveChat: creates a plain session without deny-all permissions and sends 
   assert.equal(answer.text, 'ok');
   assert.deepEqual(Object.keys(sessionBody).sort(), ['permissions', 'title']);
   assert.match(sessionBody.title, /^openbridge:[0-9a-f-]+$/i);
-  assert.deepEqual(sessionBody.permissions, [{ action: 'question', resource: '*', effect: 'deny' }], 'only interactive question is denied; non-interactive tools stay available');
+  for (const action of ['shell', 'read', 'edit', 'webfetch', 'websearch']) {
+    assert.ok(sessionBody.permissions.some((entry) => entry.action === action && entry.effect === 'ask'), `${action} asks instead of being omitted`);
+  }
+  assert.ok(sessionBody.permissions.some((entry) => entry.action === 'question' && entry.effect === 'deny'));
+  assert.ok(sessionBody.permissions.some((entry) => entry.action === 'openbridge_*' && entry.effect === 'allow'));
   assert.match(promptBody.id, /^msg_/, 'prompt idempotency id uses Session.Message.ID format');
   assert.ok(promptBody.text.endsWith('hi'));
   assert.ok(!calls.some((call) => call.endsWith('/api/agent')), 'does not depend on GET /api/agent');

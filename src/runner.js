@@ -9,7 +9,7 @@ import { spawnSafe, spawnSyncSafe } from './spawn.js';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Locate the claude executable. Returns null when not installed. */
@@ -67,6 +67,93 @@ export function hasSettingsFlag(args = []) {
   return (args || []).some(
     (a) => a === '--settings' || a === '-settings' || a.startsWith('--settings=') || a.startsWith('-settings='),
   );
+}
+
+/** Value supplied after --settings, or null when no settings flag exists. */
+export function getSettingsFlagValue(args = []) {
+  const list = args || [];
+  for (let i = 0; i < list.length; i += 1) {
+    const a = String(list[i] || '');
+    if (a === '--settings' || a === '-settings') return String(list[i + 1] || '');
+    if (a.startsWith('--settings=')) return a.slice('--settings='.length);
+    if (a.startsWith('-settings=')) return a.slice('-settings='.length);
+  }
+  return null;
+}
+
+/** Remove all --settings flags/values from forwarded args. */
+export function stripSettingsFlag(args = []) {
+  const list = args || [];
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const a = String(list[i] || '');
+    if (a === '--settings' || a === '-settings') {
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--settings=') || a.startsWith('-settings=')) continue;
+    out.push(list[i]);
+  }
+  return out;
+}
+
+/** Read a custom --settings path or inline JSON object without mutating it. */
+export function readCustomSettingsValue(value, cwd = process.cwd()) {
+  try {
+    const rawValue = String(value || '').trim();
+    const raw = rawValue.startsWith('{') ? rawValue : readFileSync(resolve(cwd, rawValue), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'settings must be a JSON object' };
+    }
+    return { ok: true, value: parsed };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+/** Merge a permission overlay into custom settings, preserving user keys/hooks/rules. */
+export function mergePermissionOverlay(baseSettings = {}, overlay = {}) {
+  const clone = JSON.parse(JSON.stringify(baseSettings || {}));
+  const baseHooks = clone.hooks && typeof clone.hooks === 'object' && !Array.isArray(clone.hooks) ? clone.hooks : {};
+  const basePermissions = clone.permissions && typeof clone.permissions === 'object' && !Array.isArray(clone.permissions)
+    ? clone.permissions
+    : {};
+
+  for (const [key, value] of Object.entries(overlay || {})) {
+    if (key === 'permissions' || key === 'hooks') continue;
+    clone[key] = value;
+  }
+  if (overlay?.permissions && typeof overlay.permissions === 'object') {
+    const merged = { ...basePermissions, ...overlay.permissions };
+    const allow = [...new Set([
+      ...(Array.isArray(basePermissions.allow) ? basePermissions.allow : []),
+      ...(Array.isArray(overlay.permissions.allow) ? overlay.permissions.allow : []),
+    ])];
+    delete merged.allow;
+    if (allow.length) merged.allow = allow;
+    if (Object.hasOwn(basePermissions, 'disableAutoMode')) merged.disableAutoMode = basePermissions.disableAutoMode;
+    clone.permissions = merged;
+  }
+  if (overlay?.hooks && typeof overlay.hooks === 'object') {
+    const mergedHooks = { ...baseHooks };
+    for (const [event, additions] of Object.entries(overlay.hooks)) {
+      if (!Array.isArray(additions)) continue;
+      const existing = Array.isArray(mergedHooks[event]) ? mergedHooks[event] : [];
+      const seen = new Set(existing.map((entry) => JSON.stringify(entry)));
+      const next = [...existing];
+      for (const entry of additions) {
+        const key = JSON.stringify(entry);
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(entry);
+        }
+      }
+      mergedHooks[event] = next;
+    }
+    clone.hooks = mergedHooks;
+  }
+  return clone;
 }
 
 /**
@@ -433,16 +520,212 @@ export function missingContextWindowNote(model, contextTokens) {
   return `no context-window metadata for ${label} in the OpenCode catalog; Claude Code keeps its default context window for this model id (set CLAUDE_CODE_MAX_CONTEXT_TOKENS to override)`;
 }
 
+export const CLAUDE_PERMISSION_MODES = ['auto-safe', 'default', 'manual', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions', 'auto'];
+
+/** Absolute path to OpenBridge's bundled PreToolUse policy hook. */
+export function permissionHookPath() {
+  return fileURLToPath(new URL('./permission-hook.js', import.meta.url));
+}
+
+function quoteHookArg(value) {
+  const text = String(value);
+  return process.platform === 'win32'
+    ? `"${text.replace(/"/g, '\\"')}"`
+    : `'${text.replace(/'/g, "'\\''")}'`;
+}
+
+/** Command line Claude Code invokes for the bundled policy hook. */
+export function permissionHookCommand({ nodePath = process.execPath, hookPath = permissionHookPath() } = {}) {
+  return `${quoteHookArg(nodePath)} ${quoteHookArg(hookPath)}`;
+}
+
+/** Build the isolated settings fragment that wires the PreToolUse hook. */
+export function buildPermissionHookSettings(command = permissionHookCommand()) {
+  return {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: 'Bash|Edit|Write|MultiEdit|Read|Glob|Grep|WebFetch',
+          hooks: [{ type: 'command', command, timeout: 5 }],
+        },
+      ],
+    },
+  };
+}
+
+/** Normalize a Claude Code permission mode; returns null for unknown values. */
+export function normalizeClaudePermissionMode(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  return CLAUDE_PERMISSION_MODES.find((mode) => mode.toLowerCase() === lower) || null;
+}
+
+/** Parse an allow-rule list from JSON, an array, or comma/newline-separated text. */
+export function parseClaudeAllowedTools(value) {
+  if (Array.isArray(value)) {
+    return value.flatMap((entry) => parseClaudeAllowedTools(entry));
+  }
+  const raw = String(value ?? '').trim();
+  if (!raw) return [];
+  if (raw.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parseClaudeAllowedTools(parsed);
+    } catch {
+      /* fall through to plain parsing */
+    }
+  }
+  return raw
+    .split(/[\n,]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/** True when the forwarded claude args already choose a permission mode. */
+export function hasPermissionModeFlag(args = []) {
+  return (args || []).some(
+    (a) => a === '--permission-mode' || a.startsWith('--permission-mode='),
+  );
+}
+
+/** True when the forwarded claude args explicitly disable permission prompts. */
+export function hasBypassPermissionsFlag(args = []) {
+  return (args || []).some(
+    (a) => a === '--dangerously-skip-permissions' || a === '--allow-dangerously-skip-permissions',
+  );
+}
+
+function permissionModeFromArgs(args = []) {
+  const list = args || [];
+  for (let i = 0; i < list.length; i++) {
+    const a = String(list[i] || '');
+    if (a.startsWith('--permission-mode=')) return normalizeClaudePermissionMode(a.slice('--permission-mode='.length));
+    if (a === '--permission-mode') return normalizeClaudePermissionMode(list[i + 1]);
+  }
+  return null;
+}
+
+/** True when the route can pass through Claude Code's Auto Mode safety check. */
+export function claudeRouteSupportsAutoMode({ model = '', anthropicNative = false, viaServe = false, protocol = '' } = {}) {
+  const label = String(model || 'the selected model').trim() || 'the selected model';
+  const isClaudeModel = /(?:^|\/)claude(?:[-_/]|$)|anthropic/i.test(label.replace(/^claude-code\//, ''));
+  return Boolean(anthropicNative) && !viaServe && (!protocol || protocol === 'anthropic-messages') && isClaudeModel;
+}
+
 /**
  * Advisory note when the launch route cannot pass through Claude Code's
  * Auto Mode server-side safety check (`safeguards` + `anthropic-beta`).
  */
 export function autoModeCompatibilityWarning({ model = '', anthropicNative = false, viaServe = false, protocol = '' } = {}) {
   const label = String(model || 'the selected model').trim() || 'the selected model';
-  const isClaudeModel = /(?:^|\/)claude(?:[-_/]|$)|anthropic/i.test(label.replace(/^claude-code\//, ''));
-  const supportsNative = Boolean(anthropicNative) && !viaServe && (!protocol || protocol === 'anthropic-messages') && isClaudeModel;
-  if (supportsNative) return null;
-  return `Auto Mode safety checks are unavailable on ${label} (requires a Claude model on a native Anthropic provider); use shift+tab (accept edits) or --permission-mode acceptEdits for unattended tool runs`;
+  if (claudeRouteSupportsAutoMode({ model, anthropicNative, viaServe, protocol })) return null;
+  return `Auto Mode safety checks are unavailable on ${label} (requires a Claude model on a native Anthropic provider); use shift+tab (accept edits) or --permission-mode acceptEdits for unattended tool runs. Switching /model mid-session to a non-Claude/non-native route cannot enable Auto Mode`;
+}
+
+/**
+ * Resolve the per-launch permission profile for a Claude child process.
+ *
+ * Non-native/non-Claude routes cannot satisfy Claude Code's Auto Mode safety
+ * check, so they default to `acceptEdits` in OpenBridge's isolated `--settings`
+ * file. That avoids Auto Mode approval prompts without ever silently enabling
+ * `bypassPermissions` or mutating the user's own Claude settings. Native
+ * Claude launches are left untouched unless the user explicitly opts in.
+ */
+export function resolveClaudePermissionProfile({
+  model = '',
+  anthropicNative = false,
+  viaServe = false,
+  protocol = '',
+  claudeArgs = [],
+  env = {},
+  permissionMode = null,
+  allowedTools = [],
+} = {}) {
+  const supportsAutoMode = claudeRouteSupportsAutoMode({ model, anthropicNative, viaServe, protocol });
+  const explicitRaw = permissionMode ?? env?.OPENBRIDGE_PERMISSION_MODE ?? null;
+  const explicitMode = normalizeClaudePermissionMode(explicitRaw);
+  const invalidMode = explicitRaw && !explicitMode ? String(explicitRaw).trim() : null;
+  const allow = [...new Set([
+    ...parseClaudeAllowedTools(env?.OPENBRIDGE_ALLOWED_TOOLS),
+    ...parseClaudeAllowedTools(allowedTools),
+  ])];
+  const claudeArgsSetMode = hasPermissionModeFlag(claudeArgs) || hasBypassPermissionsFlag(claudeArgs);
+  const explicitRequested = Boolean(explicitMode || allow.length);
+  const explicitManual = explicitMode === 'default' || explicitMode === 'manual';
+  const explicitAutoSafe = explicitMode === 'auto-safe';
+  const claudeArgsMode = permissionModeFromArgs(claudeArgs);
+  const bypassPermissions = explicitMode === 'bypassPermissions' ||
+    hasBypassPermissionsFlag(claudeArgs) ||
+    claudeArgsMode === 'bypassPermissions';
+
+  if (supportsAutoMode && !explicitRequested && !claudeArgsSetMode) {
+    return {
+      supportsAutoMode: true,
+      active: false,
+      defaultMode: null,
+      allow: [],
+      settings: null,
+      bypassPermissions: false,
+      hookAttached: false,
+      modeLabel: 'native',
+      source: 'native',
+      invalidMode: null,
+    };
+  }
+  if (claudeArgsSetMode) {
+    return {
+      supportsAutoMode,
+      active: false,
+      defaultMode: null,
+      allow: [],
+      settings: null,
+      bypassPermissions,
+      hookAttached: false,
+      modeLabel: bypassPermissions ? 'bypassPermissions' : 'manual',
+      source: 'claude-args',
+      invalidMode,
+    };
+  }
+
+  // Non-Claude/native-unavailable launches default to the safe hands-free profile:
+  // acceptEdits plus the bundled PreToolUse policy hook, with native Auto Mode
+  // explicitly disabled. Explicit manual/default or bypass modes stay distinct.
+  const autoSafe = !supportsAutoMode && !explicitManual && !bypassPermissions &&
+    (!explicitMode || explicitMode === 'acceptEdits' || explicitAutoSafe);
+  const defaultMode = explicitAutoSafe ? 'acceptEdits' : (explicitMode || (autoSafe ? 'acceptEdits' : null));
+  const permissions = {};
+  if (defaultMode) permissions.defaultMode = defaultMode;
+  if (autoSafe) permissions.disableAutoMode = 'disable';
+  if (allow.length) permissions.allow = allow;
+  const settings = {
+    ...(Object.keys(permissions).length ? { permissions } : {}),
+    ...(autoSafe ? buildPermissionHookSettings() : {}),
+  };
+  const hasSettings = Object.keys(settings).length > 0;
+
+  return {
+    supportsAutoMode,
+    active: hasSettings,
+    defaultMode,
+    allow,
+    settings: hasSettings ? settings : null,
+    bypassPermissions,
+    hookAttached: autoSafe,
+    modeLabel: autoSafe ? 'auto-safe' : bypassPermissions ? 'bypassPermissions' : explicitManual ? 'manual' : defaultMode || 'normal',
+    source: explicitRequested
+      ? (permissionMode ? 'flag' : 'env')
+      : 'safe-default',
+    invalidMode,
+  };
+}
+
+/** Prepend `--permission-mode <mode>` when claude args do not already set one. */
+export function withPermissionModeArg(args = [], mode) {
+  const normalized = normalizeClaudePermissionMode(mode);
+  if (!normalized || hasPermissionModeFlag(args) || hasBypassPermissionsFlag(args)) return args || [];
+  const cliMode = normalized === 'default' ? 'manual' : normalized === 'auto-safe' ? 'acceptEdits' : normalized;
+  return ['--permission-mode', cliMode, ...(args || [])];
 }
 
 /**

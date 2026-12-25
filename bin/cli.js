@@ -58,6 +58,14 @@ import {
   autoModeCompatibilityWarning,
   buildClaudeEnv,
   claudeNotFoundHint,
+  getSettingsFlagValue,
+  hasSettingsFlag,
+  mergePermissionOverlay,
+  normalizeClaudePermissionMode,
+  readCustomSettingsValue,
+  resolveClaudePermissionProfile,
+  stripSettingsFlag,
+  withPermissionModeArg,
   claudeSupportsDefaultModel,
   createClaudeSettingsGuard,
   createLaunchSettings,
@@ -102,6 +110,12 @@ FLAGS (must come before the "claude" subcommand)
                           claude, so claude's own -p is safe.
   --haiku-model <id>      Model for Claude Code's lightweight background/sub-agent calls
                           (default: same as --model, or opencode.json "small_model")
+  --permission-mode <mode>  Permission mode for non-Claude lanes (default: auto-safe).
+                          Explicit opt-in: auto-safe, acceptEdits, default/manual,
+                          plan, auto, bypassPermissions (warning: bypassPermissions
+                          skips all checks and requires explicit opt-in)
+  --allow-tool <rule>     Add a Claude Code permission allow rule for non-Claude lanes
+                          (repeatable; e.g. --allow-tool 'Bash(npm test:*)')
   --list                  List the active provider's chat-capable models, then exit
   --favorites             With --list, show only favorite/pinned models
   --refresh               Refresh the catalog via "opencode models --refresh"
@@ -178,6 +192,8 @@ ENVIRONMENT
   OPENBRIDGE_CONTEXT_OWN_WINDOW=1               unpinned launch uses the launch model's own context window
   OPENBRIDGE_DISABLE_STATUSLINE=1               do not install the OpenBridge live context statusLine
   OPENBRIDGE_STATUSLINE_OVERRIDE=1              opt in to replacing an existing Claude statusLine
+  OPENBRIDGE_PERMISSION_MODE                    permission mode for non-Claude lanes (default acceptEdits)
+  OPENBRIDGE_ALLOWED_TOOLS                      comma/newline/JSON Claude Code permission allow rules
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY / OPENCODE_API_KEY  Zen credential (else OPENCODE_AUTH_CONTENT / auth.json)
   OPENCODE_GO_API_KEY                         opencode-go credential (wins over OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY)
   OPENCODE_GO_BASE_URL                        opencode-go base URL override (wins over cache and OPENBRIDGE_UPSTREAM_URL)
@@ -196,7 +212,7 @@ are completely untouched.
 const isHelp = (arg) => arg === '--help' || arg === '-h';
 
 export function parseCli(argv) {
-  const flags = { model: null, haikuModel: null, provider: null, list: false, favorites: false, refresh: false, verbose: false, help: false, version: false };
+  const flags = { model: null, haikuModel: null, provider: null, permissionMode: null, allowedTools: [], list: false, favorites: false, refresh: false, verbose: false, help: false, version: false };
   const claudeArgs = [];
   let favoritesArgs = [];
   let statsArgs = [];
@@ -259,6 +275,10 @@ export function parseCli(argv) {
     if (a.startsWith('--model=')) { flags.model = a.slice('--model='.length) || needValue('--model'); continue; }
     if (a.startsWith('--haiku-model=')) { flags.haikuModel = a.slice('--haiku-model='.length) || needValue('--haiku-model'); continue; }
     if (a.startsWith('--provider=')) { flags.provider = a.slice('--provider='.length) || needValue('--provider'); continue; }
+    if (a === '--permission-mode') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.permissionMode = argv[++i]; continue; }
+    if (a.startsWith('--permission-mode=')) { flags.permissionMode = a.slice('--permission-mode='.length) || needValue('--permission-mode'); continue; }
+    if (a === '--allow-tool') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.allowedTools.push(argv[++i]); continue; }
+    if (a.startsWith('--allow-tool=')) { flags.allowedTools.push(a.slice('--allow-tool='.length) || needValue('--allow-tool')); continue; }
     if (a.startsWith('-m') && a.length > 2) { flags.model = (a[2] === '=' ? a.slice(3) : a.slice(2)) || needValue('-m'); continue; }
     if (a.startsWith('-p') && a.length > 2) { flags.provider = (a[2] === '=' ? a.slice(3) : a.slice(2)) || needValue('-p'); continue; }
     if (a.startsWith('-')) {
@@ -267,9 +287,12 @@ export function parseCli(argv) {
     throw usageError(`Unknown command: ${a}\n\nDid you mean "openbridge claude" (or --claude)?\n\n${HELP}`);
   }
   if (flags.version && flags.list) throw usageError('Cannot combine --version with --list');
+  if (flags.permissionMode && !normalizeClaudePermissionMode(flags.permissionMode)) {
+    throw usageError(`Invalid --permission-mode: ${flags.permissionMode}. Use one of: auto-safe, acceptEdits, default, manual, plan, auto, dontAsk, bypassPermissions`);
+  }
   if (command) {
     const allowedByCommand = {
-      claude: new Set(['--model', '--haiku-model', '--provider', '--refresh', '--verbose']),
+      claude: new Set(['--model', '--haiku-model', '--provider', '--permission-mode', '--allow-tool', '--refresh', '--verbose']),
       favorites: new Set(['--provider', '--refresh', '--verbose']),
       stats: new Set(),
       doctor: new Set(),
@@ -281,6 +304,8 @@ export function parseCli(argv) {
       ['--model', Boolean(flags.model)],
       ['--haiku-model', Boolean(flags.haikuModel)],
       ['--provider', Boolean(flags.provider)],
+      ['--permission-mode', Boolean(flags.permissionMode)],
+      ['--allow-tool', flags.allowedTools?.length > 0],
       ['--refresh', flags.refresh],
       ['--verbose', flags.verbose],
     ];
@@ -1238,6 +1263,24 @@ async function main() {
     viaServe: Boolean(launchProvider?.viaServe),
     protocol: launchProvider?.protocol || '',
   });
+  const permissionProfile = resolveClaudePermissionProfile({
+    model: servedDefault,
+    anthropicNative: upstream.anthropicNative,
+    viaServe: Boolean(launchProvider?.viaServe),
+    protocol: launchProvider?.protocol || '',
+    claudeArgs,
+    env,
+    permissionMode: flags.permissionMode,
+    allowedTools: flags.allowedTools,
+  });
+  const permissionModeNote =
+    permissionProfile.modeLabel === 'auto-safe'
+      ? 'auto-safe (edits + routine dev Bash auto-approved; risky commands ask)'
+      : permissionProfile.modeLabel === 'manual'
+        ? 'manual (standard per-action approval)'
+        : permissionProfile.modeLabel === 'bypassPermissions'
+          ? 'bypassPermissions (permission checks disabled)'
+          : null;
   ui.summary({
     installation: {
       installed: true,
@@ -1254,7 +1297,8 @@ async function main() {
     route: servedDefault,
     haikuRoute: servedHaiku,
     session: { mode: resumeMode ? 'resumed' : 'new', model: sessionModel },
-    ...(autoModeNote ? { autoModeNote: 'unavailable (non-Claude lane; use shift+tab or acceptEdits)' } : {}),
+    ...(permissionModeNote ? { permissionModeNote } : {}),
+    ...(autoModeNote ? { autoModeNote: permissionProfile.active && permissionProfile.defaultMode && permissionProfile.defaultMode !== 'bypassPermissions' ? `unavailable (non-Claude lane; launch permissions use ${permissionProfile.defaultMode})` : 'unavailable (non-Claude lane; use shift+tab or acceptEdits)' } : {}),
   });
 
   // Verbose runs keep the extra log details; normal TTY runs use the summary.
@@ -1271,6 +1315,18 @@ async function main() {
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
   if (autoModeNote) note(`[openbridge] ${autoModeNote}`);
+  if (permissionProfile.invalidMode) {
+    note(`[openbridge] ignoring invalid permission mode "${permissionProfile.invalidMode}"; using the safe default acceptEdits for this non-Claude lane`);
+  }
+  if (permissionModeNote) note(`[openbridge] Permission mode: ${permissionModeNote}`);
+  if (permissionProfile.active) {
+    if (permissionProfile.bypassPermissions) {
+      note('[openbridge] WARNING: bypassPermissions was explicitly enabled for this launch; Claude Code will skip all permission checks');
+    }
+    if (permissionProfile.allow.length) {
+      note(`[openbridge] permission allow rules: ${permissionProfile.allow.join(', ')}`);
+    }
+  }
   const contextNote = missingContextWindowNote(servedDefault, effectiveContextTokens);
   if (contextNote) note(`[openbridge] ${contextNote}`);
   const compatibilityNote = contextWindowCompatibilityWarning({
@@ -1355,6 +1411,24 @@ async function main() {
   } else if (hasExistingStatusLine && !statusLineOverride) {
     note(`[openbridge] keeping existing Claude statusLine from ${statusLineState.source} settings; set OPENBRIDGE_STATUSLINE_OVERRIDE=1 to use the live context status line`);
   }
+  let customSettingsFallbackWarning = null;
+  if (permissionProfile.settings) {
+    const customValue = getSettingsFlagValue(forwardArgs);
+    if (customValue) {
+      const parsedCustom = readCustomSettingsValue(customValue, process.cwd());
+      if (parsedCustom.ok) {
+        launchExtraSettings = mergePermissionOverlay(parsedCustom.value, {
+          ...(launchExtraSettings || {}),
+          ...permissionProfile.settings,
+        });
+        forwardArgs = stripSettingsFlag(forwardArgs);
+      } else {
+        customSettingsFallbackWarning = `custom --settings could not be parsed (${parsedCustom.error}); OpenBridge permission overlay/hook was not merged for this launch (falling back to --permission-mode where possible)`;
+      }
+    } else {
+      launchExtraSettings = { ...(launchExtraSettings || {}), ...permissionProfile.settings };
+    }
+  }
   try {
     // Snapshot ~/.claude/settings.json and keep any gateway model leak out of
     // it, both before launch and on exit; capture a `/model` choice into the
@@ -1371,9 +1445,21 @@ async function main() {
       env,
       homedir,
     });
-    if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
+    const hasCustomSettings = hasSettingsFlag(forwardArgs);
+    if (launchSettings && !hasCustomSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
+    const permissionSettingsApplied = Boolean(launchSettings) && !hasCustomSettings && Boolean(permissionProfile.settings);
+    if (customSettingsFallbackWarning) {
+      process.stderr.write(`[openbridge] ${customSettingsFallbackWarning}\n`);
+    }
+    if (!permissionSettingsApplied && permissionProfile.defaultMode) {
+      forwardArgs = withPermissionModeArg(forwardArgs, permissionProfile.defaultMode);
+    }
+    if (!permissionSettingsApplied && (permissionProfile.allow.length || permissionProfile.hookAttached) && !customSettingsFallbackWarning) {
+      process.stderr.write('[openbridge] a custom --settings flag takes precedence; OpenBridge permission allow rules/hook were not injected for this launch (pass --allowedTools to Claude or omit --settings)\n');
+    }
   } catch (err) {
     note(`could not create isolated Claude settings: ${err.message}`);
+    if (permissionProfile.defaultMode) forwardArgs = withPermissionModeArg(forwardArgs, permissionProfile.defaultMode);
   }
   process.once('exit', cleanupLaunchFiles);
   // Observation-only hook: cleans up on fatal uncaught exceptions/unhandled

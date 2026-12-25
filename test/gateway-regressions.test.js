@@ -32,6 +32,7 @@ import {
   createServeToolBridge,
   MAX_PENDING_CALLS,
   mergeServeBridgeConfigContent,
+  OPENCODE_BUILTIN_TOOL_PERMISSIONS,
   serveBridgeOpencodeConfig,
   serveBridgeTools,
 } from '../src/serve-tool-bridge.js';
@@ -1139,8 +1140,12 @@ test('serve bridge config publishes declared tools and keeps the user config int
   const agent = config.agents.openbridge;
   assert.equal(agent.mode, 'primary');
   assert.equal(agent.hidden, true);
-  assert.deepEqual(agent.permissions[0], { action: 'execute', resource: '*', effect: 'deny' });
-  assert.deepEqual(agent.permissions[1], { action: 'openbridge_*', resource: '*', effect: 'allow' });
+  assert.deepEqual(agent.permissions, OPENCODE_BUILTIN_TOOL_PERMISSIONS);
+  for (const action of ['shell', 'read', 'edit', 'webfetch', 'websearch']) {
+    assert.ok(agent.permissions.some((entry) => entry.action === action && entry.effect === 'ask'), `${action} asks instead of being omitted`);
+  }
+  assert.ok(agent.permissions.some((entry) => entry.action === 'question' && entry.effect === 'deny'));
+  assert.ok(agent.permissions.some((entry) => entry.action === 'openbridge_*' && entry.effect === 'allow'));
 
   const merged = mergeServeBridgeConfigContent(
     JSON.stringify({ providers: { opencode: { settings: { baseURL: 'http://127.0.0.1:1/v1' } } }, mcp: { servers: { other: { type: 'remote', url: 'x' } } } }),
@@ -1837,7 +1842,9 @@ test('serveChat bridge mode rejects internal OpenCode tool permissions and keeps
     toolBridge: bridge,
   });
   assert.equal(answer.text, 'Done via bridge.');
-  assert.deepEqual(replies, [{ decision: 'reject' }]);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].decision, 'reject');
+  assert.match(replies[0].message, /disabled in this headless OpenBridge session/);
   assert.ok(logs.some((l) => /rejected internal OpenCode tool request/.test(l)));
 });
 
