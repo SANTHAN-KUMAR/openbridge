@@ -55,6 +55,7 @@ import { createModelContextResolver } from '../src/context-resolver.js';
 import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
 import {
+  autoModeCompatibilityWarning,
   buildClaudeEnv,
   claudeNotFoundHint,
   claudeSupportsDefaultModel,
@@ -605,6 +606,10 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
   }
   const readinessUnverified = connected.length > 0 && !readinessVerified;
   const probeFails = probeSummary ? probeSummary.filter((s) => !s.ok) : [];
+  const hasNativeAnthropic = connected.some((p) => p.nativeAnthropic === true || p.compat === 'anthropic');
+  const autoModeDetail = hasNativeAnthropic
+    ? 'Auto Mode safety checks: Anthropic-native available'
+    : 'Auto Mode safety checks: unavailable on non-Anthropic/serve lanes (use acceptEdits or shift+tab)';
   if (authCorrupt || !connected.length) {
     const detail = authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : dbUnavailable ? `0 connected providers (opencode.db at ${install.discovery.dbPath} requires node:sqlite on Node >=22.5.0)` : '0 connected providers';
     const hint = authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`), or export OPENBRIDGE_ZEN_API_KEY.' : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline, start the live OpenCode service, or export OPENBRIDGE_ZEN_API_KEY.' : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.';
@@ -622,9 +627,9 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
               ? 'no routable providers'
               : 'model readiness not verified (live catalog unavailable)';
     const hint = readinessError?.hint || (badCreds.length ? 'Verify provider credentials in auth.json or env.' : probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : readinessUnverified ? 'Run `openbridge doctor --probe` to verify provider model readiness.' : 'Verify provider credentials in auth.json or env.');
-    add('providers', 'Providers & credentials', readinessError ? 'FAIL' : 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
+    add('providers', 'Providers & credentials', readinessError ? 'FAIL' : 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${autoModeDetail}; ${liveStatus}`, hint);
   } else {
-    add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${liveStatus}`);
+    add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${autoModeDetail}; ${liveStatus}`);
   }
 
   const stateFile = openbridgeStatePath({ homedir, env }), stateDir = dirname(stateFile), lockFile = `${stateFile}.lock`;
@@ -1226,6 +1231,13 @@ async function main() {
     normalizeServedModel(restoredSession.model)?.replace(/\[[^\]]*\]$/, '') === servedDefault,
   );
   const sessionModel = servedDefault;
+  const launchProvider = registry.get(upstream.providerId);
+  const autoModeNote = autoModeCompatibilityWarning({
+    model: servedDefault,
+    anthropicNative: upstream.anthropicNative,
+    viaServe: Boolean(launchProvider?.viaServe),
+    protocol: launchProvider?.protocol || '',
+  });
   ui.summary({
     installation: {
       installed: true,
@@ -1242,6 +1254,7 @@ async function main() {
     route: servedDefault,
     haikuRoute: servedHaiku,
     session: { mode: resumeMode ? 'resumed' : 'new', model: sessionModel },
+    ...(autoModeNote ? { autoModeNote: 'unavailable (non-Claude lane; use shift+tab or acceptEdits)' } : {}),
   });
 
   // Verbose runs keep the extra log details; normal TTY runs use the summary.
@@ -1257,6 +1270,7 @@ async function main() {
   note(`providers: ${[...registry.keys()].join(', ')}`);
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
+  if (autoModeNote) note(`[openbridge] ${autoModeNote}`);
   const contextNote = missingContextWindowNote(servedDefault, effectiveContextTokens);
   if (contextNote) note(`[openbridge] ${contextNote}`);
   const compatibilityNote = contextWindowCompatibilityWarning({

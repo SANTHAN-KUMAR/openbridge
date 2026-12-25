@@ -478,6 +478,10 @@ function buildSummaryItems(info = {}) {
       : `New Session · Default: ${model}`;
   const fullSessionLine = `  ${sessionLine}`;
   push(fullSessionLine, colorizeLine(fullSessionLine, THEME.claudeCoral, depth));
+  if (info.autoModeNote) {
+    const autoModeLine = `  Auto mode     ${info.autoModeNote}`;
+    push(autoModeLine, colorizeLine(autoModeLine, THEME.warnAmber, depth));
+  }
   return items;
 }
 
@@ -687,6 +691,7 @@ export function createPreflight(options = {}) {
             mode === 'resumed' ? `Resumed Session · Restored: ${model}` : `New Session · Default: ${model}`
           }\n`,
         );
+        if (info.autoModeNote) write(`[openbridge] auto mode: ${safe(info.autoModeNote)}\n`);
         return;
       }
       const infoWithDepth = { ...info, __depth: depth };

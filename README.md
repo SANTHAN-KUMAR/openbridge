@@ -491,9 +491,11 @@ provided.
   another permission mode (`shift+tab`, `--permission-mode acceptEdits`, or
   `--allowedTools`) for unattended runs on those models. On the OpenAI
   translation lanes a `safeguards` body field and the
-  `dangerous-tool-use-…` beta header are ignored cleanly (never a 400), and the
-  native relay streams the upstream response's `safeguard_results` and
-  `tool_use` ids through byte-for-byte.
+  `dangerous-tool-use-…` beta header are ignored cleanly (never a 400),
+  OpenBridge logs a once-per-launch warning on the first Auto Mode request, and
+  the native relay streams the upstream response's `safeguard_results` and
+  `tool_use` ids through byte-for-byte. See
+  [Auto mode troubleshooting](docs/troubleshooting.md#auto-mode-cant-check-actions-in-this-session).
 - **Context window** — for a model id Claude Code does not recognize,
   `openbridge claude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the OpenCode
   catalog's context limit (falling back to the same model id under another

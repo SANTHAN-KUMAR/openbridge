@@ -434,6 +434,18 @@ export function missingContextWindowNote(model, contextTokens) {
 }
 
 /**
+ * Advisory note when the launch route cannot pass through Claude Code's
+ * Auto Mode server-side safety check (`safeguards` + `anthropic-beta`).
+ */
+export function autoModeCompatibilityWarning({ model = '', anthropicNative = false, viaServe = false, protocol = '' } = {}) {
+  const label = String(model || 'the selected model').trim() || 'the selected model';
+  const isClaudeModel = /(?:^|\/)claude(?:[-_/]|$)|anthropic/i.test(label.replace(/^claude-code\//, ''));
+  const supportsNative = Boolean(anthropicNative) && !viaServe && (!protocol || protocol === 'anthropic-messages') && isClaudeModel;
+  if (supportsNative) return null;
+  return `Auto Mode safety checks are unavailable on ${label} (requires a Claude model on a native Anthropic provider); use shift+tab (accept edits) or --permission-mode acceptEdits for unattended tool runs`;
+}
+
+/**
  * Claude Code v2.1.347 reserves ~33k tokens as its auto-compaction buffer. A
  * context window at or below that size leaves no usable input budget even
  * though the model may advertise it, so it cannot be a safe unpinned floor.
