@@ -908,7 +908,12 @@ export function withRequestedPermissions(args, { flags = {}, model = '', env = p
 
 async function doUniversalCommand(command, args, flags) {
   const log = createVerboseLog(flags.verbose);
-  const warn = (m) => process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  // Once a client owns the terminal, a stray line would corrupt its screen.
+  let clientOwnsTerminal = false;
+  const warn = (m) => {
+    if (clientOwnsTerminal && !flags.verbose) return;
+    process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
+  };
   const sources = flags.source ? flags.source.split(',').map((s) => s.trim()).filter(Boolean) : null;
 
   // Optionally merge OpenCode providers when available (never required).
@@ -1073,6 +1078,8 @@ async function doUniversalCommand(command, args, flags) {
     model: `${defaultProvider}/${defaultModel}`,
     explicitModel: Boolean(flags.model),
   });
+  clientOwnsTerminal = true;
+  if (!flags.verbose) proxy.setQuiet?.(true);
   const code = await runClientHarness({
     execPath,
     args: childArgs,

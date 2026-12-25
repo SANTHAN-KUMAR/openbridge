@@ -3,7 +3,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startProxy } from '../src/proxy.js';
 import { createCanonicalRequest } from '../src/protocols/ir.js';
@@ -476,4 +481,52 @@ test('--source Claude launches honor explicit permission options only', async ()
   assert.equal(custom.args.filter(a => a === '--settings').length, 1);
   assert.match(custom.note, /takes precedence/);
   assert.equal(parseCli(['--source', 'agy', '--permission-mode', 'plan', 'claude']).flags.permissionMode, 'plan');
+});
+
+test('a background auth failure never writes over the running client', async (t) => {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":{"message":"bad key"}}');
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+  const dir = mkdtempSync(join(tmpdir(), 'openbridge-quiet-'));
+  t.after(() => {
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  // Stands in for Claude Code: sends one request through the gateway, then exits.
+  const client = join(dir, 'client.mjs');
+  writeFileSync(client, `
+    const res = await fetch(process.env.ANTHROPIC_BASE_URL + '/v1/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.ANTHROPIC_AUTH_TOKEN },
+      body: JSON.stringify({ model: 'ollama/llama3.2', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await res.text();
+    console.log('client saw', res.status);
+  `);
+  const launcher = join(dir, 'launch.mjs');
+  const root = new URL('..', import.meta.url);
+  writeFileSync(launcher, `
+    import cp from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = cp.spawn;
+    cp.spawn = (file, args, options) => spawn(process.execPath, [${JSON.stringify(client)}], options);
+    syncBuiltinESMExports();
+    process.argv = [process.execPath, ${JSON.stringify(fileURLToPath(new URL('bin/cli.js', root)))}, '--source', 'env', '-m', 'ollama/llama3.2', 'claude'];
+    await import(${JSON.stringify(new URL('bin/cli.js', root).href)});
+  `);
+  const child = spawn(process.execPath, [launcher], {
+    env: {
+      ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_PATH: process.execPath,
+      OLLAMA_HOST: `http://127.0.0.1:${upstream.address().port}`,
+    },
+  });
+  let out = '';
+  let err = '';
+  child.stdout.on('data', c => { out += c; });
+  child.stderr.on('data', c => { err += c; });
+  await new Promise(r => child.on('close', r));
+  assert.match(out, /client saw (401|502)/);
+  assert.equal(err, '');
 });
