@@ -3447,6 +3447,8 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   const liveModel = servedModelId(route.provider, route.modelId);
   let liveSink = null;
   let liveCommitted = false;
+  let deferredLiveThinking = '';
+  let sawLiveText = false;
   let unclosedToolTagChars = 0;
   let currentFinishReason = '';
   let progressTimer = null;
@@ -3503,6 +3505,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   };
   const emitLiveText = (text) => {
     if (!text) return;
+    sawLiveText = true;
     ensureLiveSink().handleDelta({
       model: liveModel,
       choices: [{ index: 0, delta: { content: text } }],
@@ -3511,6 +3514,16 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
   const emitLiveThinking = (text) => {
     if (!text) return;
     ensureLiveSink().handleThinking(text, liveModel);
+  };
+  const queueLiveThinking = (text) => {
+    if (!text) return;
+    if (sawLiveText) {
+      // Interleaving a thinking block closes the active text block mid-token.
+      // Hold it until the turn boundary so streamed text stays contiguous.
+      deferredLiveThinking += text;
+      return;
+    }
+    emitLiveThinking(text);
   };
   const emitLiveToolCall = (call) => {
     if (!call || typeof call.name !== 'string' || !call.name.trim()) return;
@@ -3558,13 +3571,13 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       return;
     }
     if (event.type === 'thinking') {
-      emitLiveThinking(event.delta);
+      queueLiveThinking(event.delta);
       return;
     }
     if (event.type === 'tool') {
       const name = typeof event.name === 'string' && event.name ? event.name : 'tool';
       const state = event.state ? ` (${event.state})` : '';
-      emitLiveThinking(`[OpenCode step: ${name}${state}]\n`);
+      queueLiveThinking(`[OpenCode step: ${name}${state}]\n`);
     }
   };
   const flushHeldText = (finishReason = '') => {
@@ -3681,6 +3694,11 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         // Narration was streamed live; finish with any tool calls that were not
         // already emitted when their <openbridge_tool_call> tag completed.
         flushHeldText(mappedFinish);
+        if (deferredLiveThinking) {
+          const pendingThinking = deferredLiveThinking;
+          deferredLiveThinking = '';
+          emitLiveThinking(pendingThinking);
+        }
         const pendingCalls = toolCalls.filter((call) => !consumeLiveTool(call));
         if (pendingCalls.length) {
           liveSink.handleDelta({

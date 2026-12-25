@@ -6768,6 +6768,49 @@ test('serveChat: every ask permission action auto-rejects immediately without ha
   }
 });
 
+test('serveChat: repeated identical built-in edit rejects stop promptly with steering feedback', async () => {
+  const replies = [];
+  const list = [
+    { type: 'assistant', time: { created: 20, completed: 21 }, content: [{ type: 'text', text: 'working' }] },
+  ];
+  const mock = serveMock({
+    lists: [list],
+    extra: ({ u, method, init }) => {
+      if (u.pathname === '/api/session/ses_x/permission' && method === 'GET') {
+        return jsonReply({ data: [{ id: 'per_edit', action: 'edit', resources: ['website/src/components/ui/openbridge-landing.tsx'] }] });
+      }
+      if (u.pathname.endsWith('/reply') && method === 'POST') {
+        replies.push(JSON.parse(init.body));
+        return jsonReply({ data: {} });
+      }
+      return null;
+    },
+  });
+  await assert.rejects(
+    serveChat({
+      server: { url: 'http://serve.test', password: 'pw' },
+      modelId: 'm',
+      body: { ...SESSION_BODY, tools: [{ name: 'Read' }, { name: 'Edit' }] },
+      fetchImpl: mock.fetchImpl,
+      pollMs: 1,
+      timeoutMs: 2000,
+    }),
+    (err) => {
+      assert.equal(err.code, 'SERVE_PERMISSION_REJECTED');
+      assert.match(err.message, /repeated the same internal tool request 2 times/);
+      assert.match(err.hint, /edit \(website\/src\/components\/ui\/openbridge-landing\.tsx\)/);
+      return true;
+    },
+  );
+  assert.equal(replies.length, 2, 'stops after two identical rejections, not six');
+  for (const reply of replies) {
+    assert.equal(reply.decision, 'reject');
+    assert.match(reply.message, /Edit/);
+    assert.match(reply.message, /plan mode/);
+  }
+  assert.ok(mock.calls.includes('DELETE /api/session/ses_x'), 'cleanup still runs');
+});
+
 test('opencode route never probes any legacy HTTP lane base when serve fails', async (t) => {
   const httpCalls = [];
   const fetchImpl = async (url) => {
@@ -7280,6 +7323,43 @@ test('serve lane streaming: mid-stream quota and failed-drain errors keep the re
       assert.match(errorEvent.data.error.message, /resets at/);
     }
   }
+});
+
+test('serve lane streaming: interleaved thinking does not split an active text block mid-word', async (t) => {
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: async ({ onProgress }) => {
+      onProgress({ type: 'text', delta: '429/r' });
+      onProgress({ type: 'thinking', delta: 'Thought for 1s' });
+      onProgress({ type: 'text', delta: 'ate-limit' });
+      return { text: '429/rate-limit', modelId: 'iceman-free' };
+    },
+    serveKeepaliveGraceMs: 5,
+    serveKeepaliveMs: 10,
+  });
+  t.after(() => proxy.close());
+  const res = await request(proxy.port, {
+    body: {
+      model: 'claude-code/opencode/iceman-free',
+      stream: true,
+      max_tokens: 16,
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(res.status, 200, res.raw);
+  const events = parseSseEvents(res.raw);
+  const textStarts = events.filter((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'text');
+  assert.equal(textStarts.length, 1, 'text remains one contiguous block');
+  const text = events
+    .filter((e) => e.event === 'content_block_delta' && e.data.delta?.type === 'text_delta')
+    .map((e) => e.data.delta.text)
+    .join('');
+  assert.equal(text, '429/rate-limit');
+  assert.ok(events.some((e) => e.event === 'content_block_start' && e.data.content_block?.type === 'thinking'));
+  assert.equal(events.at(-1).event, 'message_stop');
 });
 
 test('serve lane non-stream: pre-header SERVE_STALLED returns 504 non-retryable with clear wording', async (t) => {

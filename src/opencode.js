@@ -4560,7 +4560,10 @@ export async function serveChat({
 
   let bridgeAgentUnavailable = false;
   const MAX_BRIDGE_PERMISSION_REJECTS = 6;
+  const MAX_IDENTICAL_PERMISSION_REJECTS = 2;
   let bridgePermissionRejects = 0;
+  let lastPermissionKey = '';
+  let identicalPermissionRejects = 0;
   let lastPermissionIssue = null;
 
   /**
@@ -4620,10 +4623,23 @@ export async function serveChat({
    * Permission.CorrectedError and lets the model continue safely.
    */
   const replyPermission = async (sessionId, pending) => {
+    const declaredNames = Array.isArray(clientTools)
+      ? clientTools
+          .map((tool) => (tool && typeof tool.name === 'string' ? tool.name.trim() : ''))
+          .filter(Boolean)
+          .slice(0, 12)
+          .join(', ')
+      : '';
+    const channel = useBridge && !bridgeAgentUnavailable
+      ? 'the native openbridge_* MCP tools'
+      : '<openbridge_tool_call> tags';
+    const toolHint = declaredNames
+      ? `Use one of the declared Claude Code tools (${declaredNames}) via ${channel}. `
+      : `Use the declared Claude Code client tools via ${channel}. `;
     const feedback =
       `Built-in OpenCode tool "${pending.label}" is disabled in this headless OpenBridge session. ` +
-      'Do not call OpenCode built-in tools. Use the provided Claude Code client tools ' +
-      '(native openbridge_* MCP tools or <openbridge_tool_call> tags) or answer in text.';
+      `Do not call OpenCode built-in tools and do not retry this tool. ${toolHint}` +
+      'If you are in plan mode or no edit/write tool is available, present the plan as text instead of calling a tool.';
     try {
       const replied = await call('POST', `/api/session/${sessionId}/permission/${pending.id}/reply`, {
         decision: 'reject',
@@ -5251,16 +5267,26 @@ export async function serveChat({
         // (or another MCP server's tool) only reaches a permission prompt;
         // rejecting it is not fatal — the model gets a denied result and can
         // continue with the OpenBridge bridge tools that Claude Code runs.
-        if (bridgePermissionRejects < MAX_BRIDGE_PERMISSION_REJECTS) {
-          bridgePermissionRejects += 1;
+        bridgePermissionRejects += 1;
+        const permissionKey = `${pending.action || ''}\u0000${pending.resource || ''}`;
+        if (permissionKey === lastPermissionKey) identicalPermissionRejects += 1;
+        else {
+          lastPermissionKey = permissionKey;
+          identicalPermissionRejects = 1;
+        }
+        const tooManyIdentical = identicalPermissionRejects >= MAX_IDENTICAL_PERMISSION_REJECTS;
+        if (!tooManyIdentical && bridgePermissionRejects < MAX_BRIDGE_PERMISSION_REJECTS) {
           log(
             `[openbridge] rejected internal OpenCode tool request (${pending.label}); only Claude Code client tools run in this session`,
           );
           assertNotStalled();
           continue;
         }
+        const rejectionReason = tooManyIdentical
+          ? `the model repeated the same internal tool request ${identicalPermissionRejects} times`
+          : `the bridge auto-rejected it ${MAX_BRIDGE_PERMISSION_REJECTS} times`;
         throw new OpenBridgeError(
-          `opencode serve requested tool permission (${pending.label}) and the bridge auto-rejected it ${MAX_BRIDGE_PERMISSION_REJECTS} times`,
+          `opencode serve requested tool permission (${pending.label}) and ${rejectionReason}`,
           {
             code: 'SERVE_PERMISSION_REJECTED',
             hint: `a tool permission request was auto-rejected (${pending.label}); action=${pending.action || 'unknown'}; resource=${pending.resource || '*'}; the free-lane bridge only runs text-only sessions`,
